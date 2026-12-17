@@ -20,6 +20,7 @@ from nemoguardrails.actions.actions import action
 from nemoguardrails.actions.llm_judge import require_llm, run_llm_judged_check
 from nemoguardrails.actions.rail_outcome import RailOutcome
 from nemoguardrails.guardrails.tool_schema import Tool, ToolResult, scope_arguments, tool_call_validation
+from nemoguardrails.library.utils.limits import block_oversized_input
 from nemoguardrails.llm.taskmanager import LLMTaskManager
 from nemoguardrails.types import LLMModel, ToolCall
 
@@ -28,6 +29,7 @@ _DEFAULT_TEMPERATURE = 1e-20
 
 @action(is_system_action=True)
 @tool_call_validation
+@block_oversized_input()
 async def tool_safety_check_tool_call(
     llms: Dict[str, LLMModel],
     llm_task_manager: LLMTaskManager,
@@ -61,6 +63,7 @@ async def tool_safety_check_tool_call(
 
 
 @action(is_system_action=True)
+@block_oversized_input()
 async def tool_safety_check_tool_result(
     llms: Dict[str, LLMModel],
     llm_task_manager: LLMTaskManager,

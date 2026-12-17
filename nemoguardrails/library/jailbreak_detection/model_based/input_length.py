@@ -18,14 +18,16 @@ import hashlib
 from functools import lru_cache
 from importlib.resources import files
 
+from nemoguardrails.library.utils.windowing import WindowLimitExceeded, text_windows
+
 from .errors import JailbreakInputTooLongError, JailbreakInputValidationError
 
 MAX_INPUT_TOKENS = 2048
 TOKENIZER_SHA256 = "91f1def9b9391fdabe028cd3f3fcc4efd34e5d1f08c3bf2de513ebb5911a1854"
 
 
-@lru_cache(maxsize=1)
-def _input_tokenizer():
+@lru_cache(maxsize=2)
+def _input_tokenizer(*, truncate: bool = True):
     from tokenizers import Tokenizer
 
     resource = files(__package__).joinpath("tokenizer").joinpath("tokenizer.json.gz")
@@ -34,7 +36,10 @@ def _input_tokenizer():
         raise ValueError("Bundled jailbreak tokenizer checksum mismatch.")
     tokenizer = Tokenizer.from_str(data.decode("utf-8"))
     tokenizer.no_padding()
-    tokenizer.enable_truncation(max_length=MAX_INPUT_TOKENS + 1)
+    if truncate:
+        tokenizer.enable_truncation(max_length=MAX_INPUT_TOKENS + 1)
+    else:
+        tokenizer.no_truncation()
     return tokenizer
 
 
@@ -48,3 +53,13 @@ def validate_input_length(prompt: str) -> None:
         raise JailbreakInputTooLongError(
             f"Input exceeds the jailbreak detector's {MAX_INPUT_TOKENS}-token limit (including special tokens)."
         )
+
+
+def model_windows(prompt: str, max_windows: int) -> list[str]:
+    """Prepare all windows before cache lookup or detector dispatch."""
+    try:
+        return text_windows(prompt, _input_tokenizer(truncate=False), MAX_INPUT_TOKENS, max_windows)
+    except WindowLimitExceeded as e:
+        raise JailbreakInputTooLongError(str(e)) from e
+    except Exception as e:
+        raise JailbreakInputValidationError("Unable to verify jailbreak detector windows.") from e

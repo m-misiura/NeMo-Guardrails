@@ -21,8 +21,10 @@ import abc
 import asyncio
 import json
 import logging
+import math
 import os
 import threading
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, TypedDict
 
 from nemoguardrails.http import (
@@ -34,6 +36,7 @@ from nemoguardrails.http import (
     http_call,
 )
 from nemoguardrails.http.composition import ensure_retrying_http_client
+from nemoguardrails.library.utils.windowing import WindowLimitExceeded, text_windows
 
 if TYPE_CHECKING:
     from nemoguardrails.rails.llm.config import (
@@ -310,6 +313,26 @@ class LocalBackend(ClassifierBackend):
         return results
 
 
+@lru_cache(maxsize=16)
+def _remote_tokenizer(path: str):
+    from tokenizers import Tokenizer
+
+    tokenizer = Tokenizer.from_file(path)
+    tokenizer.no_padding()
+    tokenizer.no_truncation()
+    return tokenizer
+
+
+def _remote_windows(text: str, params: dict) -> list[str]:
+    return text_windows(
+        text,
+        _remote_tokenizer(params["tokenizer_path"]),
+        params["max_length"],
+        params.get("max_windows", 128),
+        params.get("stride"),
+    )
+
+
 class _RemoteBackend(ClassifierBackend):
     """Base class for remote HTTP classifier backends."""
 
@@ -318,6 +341,31 @@ class _RemoteBackend(ClassifierBackend):
         self._http_client = http_client
         self._timeout = _get_timeout(config)
         self._ssl = _build_ssl_config(config)
+
+    async def classify(self, text: str) -> List[ClassificationResult]:
+        params = self._config.parameters
+        if "tokenizer_path" not in params:
+            return await self._classify_window(text)
+        windows = await asyncio.to_thread(_remote_windows, text, params)
+        log.debug("Remote HF classifier: %d windows, max_length=%d", len(windows), params["max_length"])
+        results = []
+        for window in windows:
+            try:
+                scores = await self._classify_window(window)
+            except WindowLimitExceeded:
+                raise
+            except (TypeError, ValueError, KeyError):
+                raise ValueError("Invalid remote HF classifier window response.") from None
+            if not scores and self._config.engine != "fms":
+                raise ValueError("Remote HF classifier returned no prediction for a window.")
+            for item in scores:
+                if not isinstance(item["label"], str) or not item["label"] or not math.isfinite(item["score"]):
+                    raise ValueError("Remote HF classifier returned an invalid window prediction.")
+            results.extend(scores)
+        return results
+
+    @abc.abstractmethod
+    async def _classify_window(self, text: str) -> List[ClassificationResult]: ...
 
     @staticmethod
     def _retrying_http_client(client: HTTPClient) -> HTTPClient:
@@ -333,7 +381,7 @@ class _RemoteBackend(ClassifierBackend):
 
     async def _post(self, url: str, json: Dict[str, Any]) -> HTTPResponse:
         client = self._retrying_http_client(self._http_client) if self._http_client is not None else None
-        return await http_call(
+        response = await http_call(
             client,
             "POST",
             url,
@@ -343,6 +391,9 @@ class _RemoteBackend(ClassifierBackend):
             raise_for_status=False,
             factory=self._create_http_client,
         )
+        if response.status_code == 413:
+            raise WindowLimitExceeded("The remote HF classifier rejected the request as too large (HTTP 413).")
+        return response
 
 
 class VLLMBackend(_RemoteBackend):
@@ -361,7 +412,7 @@ class VLLMBackend(_RemoteBackend):
         self._url = config.base_url + "/classify"
         self._model_name = config.model
 
-    async def classify(self, text: str) -> List[ClassificationResult]:
+    async def _classify_window(self, text: str) -> List[ClassificationResult]:
         payload = {"model": self._model_name, "input": text}
 
         resp = await self._post(self._url, json=payload)
@@ -381,6 +432,8 @@ class VLLMBackend(_RemoteBackend):
             except (KeyError, TypeError) as exc:
                 raise ValueError(f"vLLM /classify item missing 'label': {exc}. Raw item: {str(item)[:200]}") from exc
             probs = item.get("probs", [])
+            if not probs and "tokenizer_path" in self._config.parameters:
+                raise ValueError("Missing window probabilities.")
             if not probs:
                 log.warning("vLLM /classify item for label '%s' has no probs; treating as score=0.0", label)
             results.append(
@@ -410,7 +463,7 @@ class KServeBackend(_RemoteBackend):
         super().__init__(config, http_client)
         self._url = f"{config.base_url}/v1/models/{config.model}:predict"
 
-    async def classify(self, text: str) -> List[ClassificationResult]:
+    async def _classify_window(self, text: str) -> List[ClassificationResult]:
         payload: Dict[str, Any] = {"instances": [text]}
 
         resp = await self._post(self._url, json=payload)
@@ -467,7 +520,7 @@ class FMSBackend(_RemoteBackend):
         self._url = config.base_url + "/api/v1/text/contents"
         self._threshold = config.threshold
 
-    async def classify(self, text: str) -> List[ClassificationResult]:
+    async def _classify_window(self, text: str) -> List[ClassificationResult]:
         payload: Dict[str, Any] = {
             "contents": [text],
             "detector_params": {"threshold": self._threshold},

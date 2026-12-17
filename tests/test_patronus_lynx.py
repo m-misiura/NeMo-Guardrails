@@ -95,6 +95,24 @@ class _PatronusLynxTaskManager:
 
 
 @pytest.mark.asyncio
+async def test_oversized_prompt_preserves_lynx_metadata_without_a_verdict():
+    config = RailsConfig.from_content(yaml_content=YAML_CONFIG)
+    config.prompts[0].max_length = 5
+    judge = FakeLLMModel(responses=[])
+    result = await patronus_lynx_check_output_hallucination(
+        llm_task_manager=LLMTaskManager(config),
+        llms={"patronus_lynx": judge},
+        model_name="patronus_lynx",
+        relevant_chunks="private evidence",
+        user_message="question",
+        bot_message="answer",
+    )
+    assert result.is_blocked and result.metadata["code"] == "capacity_exceeded"
+    assert result.metadata["hallucination"] is None and result.metadata["reasoning"] is None
+    assert judge.inference_count == 0
+
+
+@pytest.mark.asyncio
 async def test_patronus_lynx_selects_named_model_from_registry():
     task_manager = cast(LLMTaskManager, _PatronusLynxTaskManager())
     selected_llm = FakeLLMModel(responses=['{"SCORE": "PASS"}'])

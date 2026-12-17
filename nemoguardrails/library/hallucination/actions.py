@@ -21,6 +21,7 @@ from nemoguardrails import RailsConfig
 from nemoguardrails.actions import action
 from nemoguardrails.actions.rail_outcome import RailOutcome
 from nemoguardrails.context import llm_call_info_var
+from nemoguardrails.library.utils.limits import block_oversized_input
 from nemoguardrails.llm.call import llm_call
 from nemoguardrails.llm.completion_parsing import get_multiline_response, strip_quotes
 from nemoguardrails.llm.taskmanager import LLMTaskManager
@@ -40,6 +41,7 @@ def _hallucination_outcome(is_hallucination: bool) -> RailOutcome:
 
 
 @action()
+@block_oversized_input()
 async def self_check_hallucination(
     llm: LLMModel,
     llm_task_manager: LLMTaskManager,

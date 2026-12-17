@@ -28,6 +28,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import logging
 from time import time
 from typing import Dict, Optional
@@ -41,12 +42,13 @@ from nemoguardrails.library.jailbreak_detection.model_based.errors import (
     JailbreakInputTooLongError,
     JailbreakInputValidationError,
 )
-from nemoguardrails.library.jailbreak_detection.model_based.input_length import validate_input_length
+from nemoguardrails.library.jailbreak_detection.model_based.input_length import model_windows, validate_input_length
 from nemoguardrails.library.jailbreak_detection.request import (
     jailbreak_detection_heuristics_request,
     jailbreak_detection_model_request,
     jailbreak_nim_request,
 )
+from nemoguardrails.library.utils.limits import capacity_exceeded
 from nemoguardrails.llm.cache import CacheInterface
 from nemoguardrails.llm.cache.utils import (
     CacheEntry,
@@ -125,8 +127,14 @@ async def jailbreak_detection_model(
     llm_call_info_var.set(LLMCallInfo(task="jailbreak_detection_model"))
 
     try:
-        validate_input_length(prompt)
-    except (JailbreakInputTooLongError, JailbreakInputValidationError) as e:
+        if jailbreak_config.max_windows > 1:
+            windows = await asyncio.to_thread(model_windows, prompt, jailbreak_config.max_windows)
+        else:
+            validate_input_length(prompt)
+            windows = [prompt]
+    except JailbreakInputTooLongError as e:
+        return capacity_exceeded(str(e))
+    except JailbreakInputValidationError as e:
         log.warning("Jailbreak detection blocked input whose complete coverage could not be verified.")
         return RailOutcome.block(reason=str(e))
 
@@ -147,47 +155,45 @@ async def jailbreak_detection_model(
 
             log.debug("Jailbreak detection cache hit")
             return (
-                RailOutcome.block(reason=cached_result.get("reason"))
+                RailOutcome.block(reason=cached_result.get("reason"), metadata=cached_result.get("metadata"))
                 if cached_result["jailbreak"]
                 else RailOutcome.allow()
             )
 
     jailbreak_result = None
-    block_reason = None
     api_start_time = time()
 
     try:
-        if not jailbreak_api_url and not nim_base_url:
-            from nemoguardrails.library.jailbreak_detection.model_based.checks import (
-                check_jailbreak,
-            )
-
-            log.warning("No jailbreak detection endpoint set. Running in-process, NOT RECOMMENDED FOR PRODUCTION.")
-            jailbreak = check_jailbreak(prompt=prompt)
-            jailbreak_result = jailbreak["jailbreak"]
-        else:
+        for window in windows:
             if nim_base_url:
-                jailbreak = await jailbreak_nim_request(
-                    prompt=prompt,
+                jailbreak_result = await jailbreak_nim_request(
+                    prompt=window,
                     nim_url=nim_base_url,
                     nim_auth_token=nim_auth_token,
                     nim_classification_path=nim_classification_path,
                     http_client=http_client,
                 )
             elif jailbreak_api_url:
-                jailbreak = await jailbreak_detection_model_request(
-                    prompt=prompt,
+                jailbreak_result = await jailbreak_detection_model_request(
+                    prompt=window,
                     api_url=jailbreak_api_url,
                     http_client=http_client,
                 )
+            else:
+                from nemoguardrails.library.jailbreak_detection.model_based.checks import check_jailbreak
 
-            jailbreak_result = jailbreak
-        if not isinstance(jailbreak_result, bool):
-            raise JailbreakDetectionError("Jailbreak detector did not return a boolean verdict.")
-    except (JailbreakInputTooLongError, JailbreakInputValidationError) as e:
+                log.warning("No jailbreak detection endpoint set. Running in-process, NOT RECOMMENDED FOR PRODUCTION.")
+                jailbreak_result = check_jailbreak(prompt=window)["jailbreak"]
+            if not isinstance(jailbreak_result, bool):
+                raise JailbreakDetectionError("Jailbreak detector did not return a boolean verdict.")
+            if jailbreak_result:
+                break
+        outcome = RailOutcome.block() if jailbreak_result else RailOutcome.allow()
+    except JailbreakInputTooLongError as e:
+        outcome = capacity_exceeded(str(e))
+    except JailbreakInputValidationError as e:
         log.warning("Jailbreak detection blocked input whose complete coverage could not be verified.")
-        jailbreak_result = True
-        block_reason = str(e)
+        outcome = RailOutcome.block(reason=str(e))
 
     api_duration = time() - api_start_time
 
@@ -213,11 +219,11 @@ async def jailbreak_detection_model(
 
         cache_key = create_normalized_cache_key(prompt, normalize_whitespace=False)
         cache_entry: CacheEntry = {
-            "result": {"jailbreak": jailbreak_result, "reason": block_reason},
+            "result": {"jailbreak": outcome.is_blocked, "reason": outcome.reason, "metadata": dict(outcome.metadata)},
             "llm_stats": None,
             "llm_metadata": extract_llm_metadata_for_cache(),
         }
         cache.put(cache_key, cache_entry)
         log.debug("Jailbreak detection result cached")
 
-    return RailOutcome.block(reason=block_reason) if jailbreak_result else RailOutcome.allow()
+    return outcome

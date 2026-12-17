@@ -107,17 +107,36 @@ There is currently one available model-based detection, using a random forest-ba
 
 #### Input Length Limit
 
-The `jailbreak detection model` rail accepts up to 2,048 tokens, including special tokens, counted with the Snowflake tokenizer.
+By default, the `jailbreak detection model` rail checks one window of up to 2,048 tokens, including special tokens, counted with the bundled Snowflake tokenizer.
 It blocks longer inputs before cache lookup, local inference, or a remote detector request.
 This limit applies to in-process, `server_endpoint`, and NIM-backed model checks.
 The bundled detector server returns HTTP 413 from `/model`, which the rail also treats as a block.
+For either size rejection, the action returns `RailOutcome.block()` with `metadata["code"]` set to `"capacity_exceeded"`.
+Both engines ask for shorter text. A tokenizer failure still blocks the request without reporting a size rejection.
 
 <Warning>
 
 This is a breaking behavior change for oversized messages. Earlier versions classified only a truncated prefix and could allow the full message to proceed.
-The model rail now rejects the message. Applications must keep each submitted message within the detector's limit, including special tokens.
+The default single-window policy rejects the message.
 
 </Warning>
+
+To evaluate longer inputs, set `rails.config.jailbreak_detection.max_windows` to a positive integer greater than `1`.
+
+```yaml
+rails:
+  config:
+    jailbreak_detection:
+      max_windows: 4
+```
+
+The rail verifies all text slices before calling the detector. Consecutive windows overlap by
+at least 32 content tokens. A positive detection in any window blocks the input. An allow requires
+a negative result for every window. Inputs that exceed the budget or cannot preserve the
+original token sequence still block. Each window can require a separate detector call.
+Use this option only when the detector uses the same tokenizer and window-level decisions
+are appropriate. A single window cannot detect patterns that require context beyond its boundaries.
+The heuristic checks keep their own scoring rules.
 
 Input validation uses a bundled, revision-pinned tokenizer and runs offline.
 All model checks, including NIM-backed and `server_endpoint` checks, require the `tokenizers` package for this validation.

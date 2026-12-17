@@ -52,6 +52,15 @@ config = RailsConfig.from_content(
 
 
 @pytest.mark.asyncio
+async def test_oversized_prompt_for_agreement_stops_before_judgment():
+    limited = config.model_copy(deep=True)
+    limited.prompts[0].max_length = 5
+    chat = TestChat(limited, llm_completions=["  express greeting", '  "Hello there!"', "One", "Two"])
+    result = await chat.app.generate_async(messages=[{"role": "user", "content": "hi"}])
+    assert result["content"] == "The text is too long to check. Please shorten it and try again."
+
+
+@pytest.mark.asyncio
 async def test_no_hallucination_detected():
     chat = TestChat(
         config,

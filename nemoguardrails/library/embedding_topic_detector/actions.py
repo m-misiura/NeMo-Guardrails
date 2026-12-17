@@ -21,6 +21,8 @@ import logging
 from nemoguardrails.actions import action
 from nemoguardrails.actions.rail_outcome import RailOutcome
 from nemoguardrails.guardrails.tool_schema import Tool, ToolResult, tool_call_validation
+from nemoguardrails.library.utils.limits import block_oversized_input
+from nemoguardrails.library.utils.windowing import WindowLimitExceeded
 from nemoguardrails.rails.llm.config import RailsConfig
 from nemoguardrails.types import ToolCall
 
@@ -32,6 +34,7 @@ class EmbeddingTopicError(RuntimeError):
 
 
 @action(is_system_action=True)
+@block_oversized_input()
 async def embedding_topic_check(source: str, text: str, config: RailsConfig, policy: str) -> RailOutcome:
     if source not in ("input", "output", "tool_call", "tool_result"):
         raise EmbeddingTopicError("Invalid embedding topic source.")
@@ -48,6 +51,8 @@ async def embedding_topic_check(source: str, text: str, config: RailsConfig, pol
         result = await asyncio.get_running_loop().run_in_executor(
             settings._runtime.embedding.executor, settings._runtime.match, settings, text
         )
+    except WindowLimitExceeded:
+        raise
     except ImportError:
         # Imports can also fail inside model code; never forward arbitrary text.
         package = "sentence-transformers" if settings.embedding_engine == "SentenceTransformers" else "fastembed"

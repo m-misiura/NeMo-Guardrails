@@ -2,7 +2,9 @@ flow self check output $variant="self_check_output"
   $response = await SelfCheckOutputAction(variant=$variant)
 
   if $response.is_blocked
-    if $system.config.enable_rails_exceptions
+    if $response.metadata.get("refusal_message")
+      bot say $response.metadata["refusal_message"]
+    else if $system.config.enable_rails_exceptions
       send OutputRailException(message="Output not allowed. The output was blocked by the 'self check output' flow.")
     else
       bot refuse to respond

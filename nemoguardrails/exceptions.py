@@ -37,6 +37,7 @@ __all__ = [
     "StreamingNotSupportedError",
     "RailTypeNotConfiguredError",
     "RailTypeNotSupportedError",
+    "PromptTooLongError",
     "ToolConversationTooLongError",
 ]
 
@@ -102,6 +103,15 @@ class InvalidStateError(ValueError):
     """
 
     pass
+
+
+class PromptTooLongError(Exception):
+    """The rendered prompt still exceeds its character budget after history trimming."""
+
+    def __init__(self, actual_length: int, max_length: int):
+        self.actual_length = actual_length
+        self.max_length = max_length
+        super().__init__(f"Prompt exceeds max length of {max_length} characters even without history")
 
 
 class ToolConversationTooLongError(ValueError):

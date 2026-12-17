@@ -17,6 +17,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -29,8 +30,11 @@ from nemoguardrails.library.embedding_topic_detector.matching import (
     MatchResult,
     normalized_vectors,
 )
+from nemoguardrails.library.utils.windowing import WindowLimitExceeded, text_windows
 
 if TYPE_CHECKING:
+    from tokenizers import Tokenizer
+
     from nemoguardrails.library.embedding_topic_detector.rail_config import EmbeddingTopicDetector
 
 
@@ -48,6 +52,29 @@ class SharedEmbeddingModel:
         default_factory=lambda: ThreadPoolExecutor(max_workers=1, thread_name_prefix="embedding-topic"), repr=False
     )
 
+    @cached_property
+    def windowing(self) -> tuple["Tokenizer", int] | None:
+        """Copy the loaded tokenizer once, leaving the provider's inference settings intact."""
+        backend = getattr(self.model, "model", None)
+        if self.model is None or backend is None:
+            return None
+        from tokenizers import Tokenizer
+
+        if self.model.engine_name == "FastEmbed":
+            tokenizer = getattr(backend.model, "tokenizer", None)
+            limit = (getattr(tokenizer, "truncation", None) or {}).get("max_length")
+        else:
+            if getattr(backend, "default_prompt_name", None):
+                return None
+            tokenizer = getattr(getattr(backend, "tokenizer", None), "backend_tokenizer", None)
+            limit = getattr(backend, "max_seq_length", None)
+        if not isinstance(tokenizer, Tokenizer) or not isinstance(limit, int) or limit <= 0:
+            return None
+        copy = Tokenizer.from_str(tokenizer.to_str())
+        copy.no_padding()
+        copy.no_truncation()
+        return copy, limit
+
 
 @dataclass
 class TopicRuntime:
@@ -64,14 +91,25 @@ class TopicRuntime:
             provider = EmbeddingProviderRegistry().get(settings.embedding_engine)
             self.embedding.model = provider(embedding_model=settings.embedding_model)
         model = self.embedding.model
+        windowing = self.embedding.windowing
+        windows = text_windows(text, *windowing, settings.max_windows) if windowing else [text]
         if self.prepared is None:
+            if windowing:
+                tokenizer, limit = windowing
+                if any(len(tokenizer.encode(text).ids) > limit for _, group in settings.examples for text in group):
+                    raise WindowLimitExceeded("Shorten the topic example to fit the embedding model.")
             self.prepared = self._prepare(settings, model)
         prepared = self.prepared
-        query = normalized_vectors(model.encode([text]), 1, prepared.dimension)[0]
-        result = prepared.matcher.match(query, settings.threshold)
-        if not isinstance(result, MatchResult):
-            raise TypeError("Embedding algorithms must return MatchResult.")
-        return result
+        results = []
+        for start in range(0, len(windows), settings.batch_size):
+            batch = windows[start : start + settings.batch_size]
+            for query in normalized_vectors(model.encode(batch), len(batch), prepared.dimension):
+                result = prepared.matcher.match(query, settings.threshold)
+                if not isinstance(result, MatchResult):
+                    raise TypeError("Embedding algorithms must return MatchResult.")
+                results.append(result)
+        select = min if settings.mode == "allowlist" else max
+        return select(results, key=lambda result: result.score)
 
     @staticmethod
     def _prepare(settings: "EmbeddingTopicDetector", model: EmbeddingModel) -> PreparedTopic:

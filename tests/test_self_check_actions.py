@@ -20,13 +20,18 @@ import pytest
 
 from nemoguardrails import RailsConfig
 from nemoguardrails.actions.rail_outcome import RailOutcome
+from nemoguardrails.exceptions import PromptTooLongError
+from nemoguardrails.library.content_safety.actions import content_safety_check_input, content_safety_check_output
 from nemoguardrails.library.factchecking.align_score import actions as alignscore_actions
 from nemoguardrails.library.factchecking.align_score.actions import alignscore_check_facts
+from nemoguardrails.library.llama_guard.actions import llama_guard_check_input, llama_guard_check_output
 from nemoguardrails.library.self_check.facts.actions import _fact_check_outcome, self_check_facts
 from nemoguardrails.library.self_check.input_check.actions import self_check_input
 from nemoguardrails.library.self_check.output_check.actions import self_check_output
+from nemoguardrails.library.utils.prompt_windows import render_prompt_windows
 from nemoguardrails.llm.taskmanager import LLMTaskManager
 from nemoguardrails.testing import RecordingHTTPClient
+from nemoguardrails.types import LLMResponse
 from tests.utils import FakeLLMModel, TestChat
 
 
@@ -132,6 +137,100 @@ async def test_self_check_input_block_returns_rail_outcome():
     )
 
     assert outcome == RailOutcome.block()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat", [False, True])
+async def test_oversized_prompt_counts_rendered_characters_before_calling_judge(chat):
+    template = "Q: {{ user_input }}"
+    prompt = {"messages": [{"type": "user", "content": template}]} if chat else {"content": template}
+    limit = 5 + int(chat)  # Chat message measurement includes a newline.
+    config = RailsConfig.from_content(config={"prompts": [{"task": "self_check_input", "max_length": limit, **prompt}]})
+    manager = LLMTaskManager(config)
+    llm = FakeLLMModel(responses=["no"])
+    allowed = await self_check_input(llms={}, llm=llm, llm_task_manager=manager, user_message="é界")
+    assert allowed == RailOutcome.allow()
+    with pytest.raises(PromptTooLongError) as exc:
+        manager.render_task_prompt("self_check_input", context={"user_input": "é界!"})
+    assert exc.value.actual_length == limit + 1
+    assert exc.value.max_length == limit
+    outcome = await self_check_input(llms={}, llm=llm, llm_task_manager=manager, user_message="é界!")
+    assert outcome.is_blocked and not outcome.failed
+    assert outcome.metadata["code"] == "capacity_exceeded"
+    assert f"max_length={limit}" in outcome.reason
+    assert "é界" not in str(outcome)
+    assert llm.inference_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action,task",
+    [
+        (self_check_input, "self_check_input"),
+        (self_check_output, "self_check_output"),
+        (llama_guard_check_output, "llama_guard_check_output"),
+        (content_safety_check_output, "content_safety_check_output $model=judge"),
+        (llama_guard_check_input, "llama_guard_check_input"),
+        (content_safety_check_input, "content_safety_check_input $model=judge"),
+    ],
+)
+@pytest.mark.parametrize("replies,blocked", [(["safe", "safe"], False), (["safe", "unsafe"], True), (["unsafe"], True)])
+async def test_judge_windows(action, task, replies, blocked):
+    output = "_output" in task
+    template = "{{ user_input }}: {{ bot_response }}" if output else "Q: {{ user_input }}"
+    prompt = dict(task=task, content=template, max_length=7, max_windows=2, output_parser="is_content_safe")
+    manager = LLMTaskManager(RailsConfig.from_content(config={"prompts": [prompt]}))
+    judge = FakeLLMModel(responses=replies)
+    kwargs = dict(
+        llms={"judge": judge, "self_check_input": judge, "self_check_output": judge},
+        model_name="judge",
+        llm_task_manager=manager,
+    )
+    if output:
+        kwargs["user_message"] = "Q"
+    field = "bot_message" if output else "user_message"
+    overflow = await action(**kwargs, **{field: "abcdefgh"})
+    assert overflow.is_blocked and overflow.metadata["code"] == "capacity_exceeded"
+    assert judge.inference_count == 0
+    outcome = await action(**kwargs, **{field: "abcdefg"})
+    assert outcome.is_blocked == blocked
+    assert judge.inference_count == len(replies)
+
+
+def test_chat_windows_preserve_question_and_overlap_unicode_output():
+    messages = [
+        {"type": "system", "content": "Check"},
+        {"type": "user", "content": "{{ user_input }}"},
+        {"type": "assistant", "content": "{{ bot_response }}"},
+    ]
+    prompt = dict(task="self_check_output", messages=messages, max_length=15, max_windows=2)
+    manager = LLMTaskManager(RailsConfig.from_content(config={"prompts": [prompt]}))
+    windows = render_prompt_windows(manager, "self_check_output", {"user_input": "why", "bot_response": "abc界def"})
+    assert [[message["content"] for message in window] for window in windows] == [
+        ["Check", "why", "abc界"],
+        ["Check", "why", "界def"],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_output_windows_never_split_the_question():
+    prompt = dict(task="self_check_output", content="{{ user_input }}: {{ bot_response }}", max_length=7, max_windows=3)
+    manager = LLMTaskManager(RailsConfig.from_content(config={"prompts": [prompt]}))
+    judge = FakeLLMModel(responses=[])
+    outcome = await self_check_output(
+        llms={}, llm=judge, llm_task_manager=manager, user_message="question", bot_message="answer"
+    )
+    assert outcome.is_blocked and outcome.metadata["code"] == "capacity_exceeded"
+    assert judge.inference_count == 0
+
+
+@pytest.mark.asyncio
+async def test_truncated_window_cannot_allow_input():
+    prompt = dict(task="self_check_input", content="{{ user_input }}", max_length=4, max_windows=2)
+    manager = LLMTaskManager(RailsConfig.from_content(config={"prompts": [prompt]}))
+    judge = FakeLLMModel(llm_responses=[LLMResponse(content="no", finish_reason="length")])
+    with pytest.raises(ValueError, match="Incomplete safety verdict"):
+        await self_check_input(llms={}, llm=judge, llm_task_manager=manager, user_message="abcdefg")
 
 
 def test_self_check_input_flow_preserves_mask_event():

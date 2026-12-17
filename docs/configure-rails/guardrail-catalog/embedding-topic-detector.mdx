@@ -100,7 +100,8 @@ corresponding tool call in the conversation. See
 | `embedding_engine` | `FastEmbed` (default) or `SentenceTransformers`. |
 | `embedding_model` | Defaults to `all-MiniLM-L6-v2`. |
 | `algorithm` | `nearest_example`, the only built-in matcher. |
-| `batch_size` | Examples encoded per preparation batch; defaults to 32. |
+| `batch_size` | Examples or input windows encoded per batch. Defaults to 32. |
+| `max_windows` | Maximum windows per check. Defaults to 128. Set to 1 to block text that exceeds one supported window. |
 
 Cosine scores within floating-point roundoff of `1` are rounded to `1`, so an
 identical embedding matches at threshold `1.0`.
@@ -141,8 +142,7 @@ the manifest does not yet validate dependencies for the selected provider at sta
 Both providers run locally and may download the model on first use. Within a
 configuration, policies with identical `embedding_engine` and `embedding_model`
 values share one model instance. Each policy caches its own example embeddings
-in batches. Later checks embed the text once per policy and score it against those
-vectors. Inference runs in a dedicated worker per shared model. Waiting checks
+in batches. Later checks score the input against those vectors. Inference runs in a dedicated worker per shared model. Waiting checks
 queue without occupying shared executor threads. Cancelled queued checks do not
 run; an in-progress encode finishes before the next check. Different model
 settings or separately loaded configurations use separate instances.
@@ -151,7 +151,25 @@ The thresholds above are illustrative. Calibrate each policy with representative
 matching and non-matching texts; similarity scores are not probabilities. Use
 answer examples for output policies and request examples for input policies.
 
-Long text may be truncated by the embedding model; this rail does not chunk it.
+## Long inputs
+
+For both providers, the rail splits long text automatically when the model exposes
+a compatible fast tokenizer and a finite token limit. The default MiniLM model
+uses 256 tokens including two special tokens. Adjacent windows repeat up to 32
+content tokens by default, with extra overlap when needed to keep words intact.
+
+A blocklist blocks if any window matches. An allowlist requires every window to
+match an allowed topic. Different windows can match different allowed topics.
+The result reports the highest similarity for a blocklist and the lowest
+per-window similarity for an allowlist. Calibrate the threshold using long text too.
+
+If the input exceeds the window budget or the rail cannot preserve token coverage,
+the check blocks with `capacity_exceeded`. Each topic example must fit in one
+window. Shorten oversized examples in the policy configuration.
+
+Models without a compatible tokenizer or known limit and SentenceTransformers
+models with a default prompt retain provider handling and may truncate text.
+
 Checks use the current text, without conversation history. Mixed topics, negation,
 and short follow-ups can be ambiguous. Topic matching does not replace prompt
 injection detection.

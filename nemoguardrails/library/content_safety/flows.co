@@ -7,7 +7,9 @@ flow content safety check input $model
   $policy_violations = $response.metadata["policy_violations"]
 
   if not $allowed
-    if $system.config.enable_rails_exceptions
+    if $response.metadata.get("refusal_message")
+      bot say $response.metadata["refusal_message"]
+    else if $system.config.enable_rails_exceptions
       send ContentSafetyCheckInputException(message="Input not allowed. The input was blocked by the 'content safety check input $model='{$model}'' flow.")
     else
       if $system.config.rails.config.content_safety.multilingual.enabled
@@ -26,7 +28,9 @@ flow content safety check output $model
   $policy_violations = $response.metadata["policy_violations"]
 
   if not $allowed
-    if $system.config.enable_rails_exceptions
+    if $response.metadata.get("refusal_message")
+      bot say $response.metadata["refusal_message"]
+    else if $system.config.enable_rails_exceptions
       send ContentSafetyCheckOuputException(message="Output not allowed. The output was blocked by the 'content safety check output $model='{$model}'' flow.")
     else
       if $system.config.rails.config.content_safety.multilingual.enabled

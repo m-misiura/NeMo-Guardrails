@@ -23,6 +23,7 @@ from nemoguardrails.actions import action
 from nemoguardrails.actions.rail_outcome import RailOutcome
 from nemoguardrails.context import llm_call_info_var
 from nemoguardrails.http import HTTPClient, http_call
+from nemoguardrails.library.utils.limits import block_oversized_input
 from nemoguardrails.llm.call import llm_call
 from nemoguardrails.llm.taskmanager import LLMTaskManager
 from nemoguardrails.llm.types import Task
@@ -78,6 +79,7 @@ def _get_patronus_lynx_model(
 
 
 @action()
+@block_oversized_input(hallucination=None, reasoning=None)
 async def patronus_lynx_check_output_hallucination(
     llm_task_manager: LLMTaskManager,
     llms: Mapping[str, LLMModel],

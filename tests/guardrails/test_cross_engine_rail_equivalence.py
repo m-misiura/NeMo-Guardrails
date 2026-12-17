@@ -220,6 +220,17 @@ class TestModelBackedRailsAgreeAcrossEngines:
     """The three model-backed rails reach the same decision on both engines."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "case", [c for c in MODEL_RAIL_CASES if not c.expect_blocked], ids=lambda c: c.model_type + "_" + c.direction
+    )
+    async def test_oversized_prompt_blocks_before_judgment(self, case: ModelRailCase):
+        config = _model_rail_config(case)
+        config["prompts"][0]["max_length"] = 5
+        expected = "The text is too long to check. Please shorten it and try again."
+        assert await _llmrails_reply(config, (case.model_type, case.rail_reply)) == expected
+        assert await _iorails_reply(config, case.rail_reply) == expected
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("case", MODEL_RAIL_CASES, ids=[case.case_id for case in MODEL_RAIL_CASES])
     async def test_engines_reach_the_same_decision(self, case: ModelRailCase):
         """One model reply drives both engines to the same allow-or-block outcome."""

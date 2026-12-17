@@ -15,13 +15,14 @@
 
 """Test for InternalEvent handling in topic_safety_check_input action."""
 
-from unittest.mock import AsyncMock, patch
-
 import pytest
 
+from nemoguardrails import RailsConfig
 from nemoguardrails.colang.v2_x.runtime.flows import InternalEvent
-from nemoguardrails.library.topic_safety.actions import topic_safety_check_input
-from nemoguardrails.types import LLMResponse
+from nemoguardrails.library.topic_safety.actions import TOPIC_SAFETY_OUTPUT_RESTRICTION, topic_safety_check_input
+from nemoguardrails.llm.cache.lfu import LFUCache
+from nemoguardrails.llm.taskmanager import LLMTaskManager
+from nemoguardrails.testing.fake_model import FakeLLMModel
 
 
 @pytest.mark.asyncio
@@ -31,6 +32,7 @@ async def test_topic_safety_check_input_with_internal_events():
     This test would fail before the fix with:
     TypeError: 'InternalEvent' object is not subscriptable
     """
+    reply = "I'm doing well, thank you!"
     internal_events = [
         InternalEvent(
             name="UtteranceUserActionFinished",
@@ -38,33 +40,31 @@ async def test_topic_safety_check_input_with_internal_events():
         ),
         InternalEvent(
             name="StartUtteranceBotAction",
-            arguments={"script": "I'm doing well, thank you!"},
+            arguments={"script": reply},
         ),
     ]
 
-    class MockTaskManager:
-        def render_task_prompt(self, task):
-            return "Check if the conversation is on topic."
+    task = "topic_safety_check_input $model=topic_control"
+    system = TOPIC_SAFETY_OUTPUT_RESTRICTION
+    limit = len(f"{system}\n{reply}\nHello there\n")
+    config = RailsConfig.from_content(config={"prompts": [{"task": task, "content": system, "max_length": limit}]})
+    judge = FakeLLMModel(responses=["on-topic"])
+    manager = LLMTaskManager(config)
+    cache = LFUCache(maxsize=1)
 
-        def get_stop_tokens(self, task):
-            return []
-
-        def get_max_tokens(self, task):
-            return 10
-
-    llms = {"topic_control": "mock_llm"}
-    llm_task_manager = MockTaskManager()
-
-    with patch("nemoguardrails.library.topic_safety.actions.llm_call", new_callable=AsyncMock) as mock_llm_call:
-        mock_llm_call.return_value = LLMResponse(content="on-topic")
-
-        # should not raise TypeError: 'InternalEvent' object is not subscriptable
-        result = await topic_safety_check_input(
-            llms=llms,
-            llm_task_manager=llm_task_manager,
+    async def check(text):
+        return await topic_safety_check_input(
+            llms={"topic_control": judge},
+            llm_task_manager=manager,
             model_name="topic_control",
-            context={"user_message": "Hello"},
+            user_message=text,
             events=internal_events,
+            model_caches={"topic_control": cache},
         )
 
-    assert result.is_blocked is False
+    assert not (await check("Hello there")).is_blocked
+    assert cache.size() == 1
+    # The extra space exceeds the budget but normalizes to the same cache key.
+    blocked = await check("Hello  there")
+    assert blocked.is_blocked and blocked.metadata["code"] == "capacity_exceeded"
+    assert judge.inference_count == 1

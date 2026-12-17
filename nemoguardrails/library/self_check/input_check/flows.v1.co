@@ -5,8 +5,11 @@ define flow self check input
   $response = execute self_check_input
 
   if $response.is_blocked
+    $refusal_message = $response.metadata.get("refusal_message")
     do mask blocked user input
-    if $config.enable_rails_exceptions
+    if $refusal_message
+      create event BotMessage(text=$refusal_message)
+    else if $config.enable_rails_exceptions
       create event InputRailException(message="Input not allowed. The input was blocked by the 'self check input' flow.")
     else
       bot refuse to respond

@@ -65,6 +65,7 @@ class EmbeddingTopicDetector(RailConfigBaseModel):
     threshold: float = Field(allow_inf_nan=False)
     mode: Literal["allowlist", "blocklist"] = "allowlist"
     examples: Examples = Field(min_length=1)
+    max_windows: int = Field(default=128, ge=1, strict=True)
     batch_size: int = Field(default=32, ge=1, strict=True)
 
     _runtime: "TopicRuntime" = PrivateAttr(default_factory=_new_runtime)

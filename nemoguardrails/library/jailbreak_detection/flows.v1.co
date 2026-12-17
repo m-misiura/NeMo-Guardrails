@@ -31,7 +31,10 @@ define subflow jailbreak detection model
   $is_jailbreak = $response.is_blocked
 
   if $is_jailbreak
-    if $config.enable_rails_exceptions
+    $refusal_message = $response.metadata.get("refusal_message")
+    if $refusal_message
+      create event BotMessage(text=$refusal_message)
+    else if $config.enable_rails_exceptions
       create event JailbreakDetectionRailException(message="Jailbreak attempt detected. The user's prompt was identified as an attempted jailbreak. Please ensure your prompt adheres to the guidelines.")
     else
       bot refuse to respond

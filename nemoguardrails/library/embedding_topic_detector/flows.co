@@ -2,12 +2,18 @@ flow embedding topic check input $policy
   global $user_message
   $result = await EmbeddingTopicCheckAction(source="input", text=$user_message, policy=$policy)
   if $result.is_blocked
-    bot refuse to respond
+    if $result.metadata.get("refusal_message")
+      bot say $result.metadata["refusal_message"]
+    else
+      bot refuse to respond
     abort
 
 flow embedding topic check output $policy
   global $bot_message
   $result = await EmbeddingTopicCheckAction(source="output", text=$bot_message, policy=$policy)
   if $result.is_blocked
-    bot refuse to respond
+    if $result.metadata.get("refusal_message")
+      bot say $result.metadata["refusal_message"]
+    else
+      bot refuse to respond
     abort

@@ -219,6 +219,12 @@ class TaskPrompt(BaseModel):
         description="The maximum length of the prompt in number of characters.",
         ge=1,
     )
+    max_windows: int = Field(
+        default=1,
+        ge=1,
+        strict=True,
+        description="Maximum overlapping text windows for independent input or output safety checks.",
+    )
     mode: Optional[str] = Field(
         default=_default_config["prompting_mode"],
         description="Corresponds to the `prompting_mode` for which this prompt is fetched. Default is 'standard'.",
@@ -244,6 +250,24 @@ class TaskPrompt(BaseModel):
             raise InvalidRailsConfigurationError("Only one of `content` or `messages` must be provided.")
 
         return values
+
+    @model_validator(mode="after")
+    def validate_windowing(self):
+        if self.max_windows > 1:
+            if self.max_length is None:
+                raise ValueError("Prompt windowing requires max_length.")
+            if self.task.split(" ", 1)[0] not in (
+                "content_safety_check_input",
+                "content_safety_check_output",
+                "llama_guard_check_input",
+                "llama_guard_check_output",
+                "self_check_input",
+                "self_check_output",
+            ):
+                raise ValueError(
+                    "Prompt windowing requires a content safety, Llama Guard or self-check input or output prompt."
+                )
+        return self
 
 
 class LogAdapterConfig(BaseModel):

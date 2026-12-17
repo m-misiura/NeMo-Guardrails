@@ -24,6 +24,7 @@ from transformers.pipelines.base import ChunkPipeline
 from transformers.tokenization_utils_base import LARGE_INTEGER
 
 from nemoguardrails.library.hf_classifier.compatibility import ensure_overflow_support
+from nemoguardrails.library.utils.windowing import check_window_budget, check_window_count, default_overlap
 
 
 @dataclass
@@ -173,27 +174,15 @@ class ChunkedTextClassificationPipeline(ChunkPipeline, TextClassificationPipelin
         capacity = limit - special_tokens
         if capacity <= 0:
             raise ValueError("HF classifier window limit must exceed the tokenizer's special-token count.")
-        stride = kwargs.get("stride", min(32, capacity // 4))
-        if not 0 <= stride < capacity:
-            raise ValueError(
-                "HF classifier stride must be non-negative and smaller than the window's content token capacity."
-            )
-        step = capacity - stride
-        window_count = 1 + max(0, (len(expected) - capacity + step - 1) // step)
-        if window_count > max_windows:
-            raise ValueError(
-                "HF classifier input exceeds max_windows; shorten the input or increase the window budget."
-            )
+        stride = kwargs.get("stride", default_overlap(capacity))
+        check_window_count(len(expected), capacity, stride, max_windows)
         encoded = self.tokenizer(
             inputs,
             **{**kwargs, "max_length": limit, "stride": stride, "truncation": True, "return_overflowing_tokens": True},
         )
         encoded.pop("overflow_to_sample_mapping", None)
         count = len(encoded["input_ids"])
-        if count > max_windows:
-            raise ValueError(
-                "HF classifier input exceeds max_windows; shorten the input or increase the window budget."
-            )
+        check_window_budget(count, max_windows)
         _verify_coverage(expected, encoded, stride, self.tokenizer.truncation_side)
         if any(len(ids) > limit for ids in encoded["input_ids"]):
             raise ValueError("HF classifier padding exceeds the model input limit; adjust the padding parameters.")

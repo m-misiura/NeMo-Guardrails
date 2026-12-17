@@ -22,7 +22,7 @@ from typing import Any, Callable, Dict, List, Optional, Union
 from jinja2 import meta
 from jinja2.sandbox import SandboxedEnvironment
 
-from nemoguardrails.exceptions import ToolConversationTooLongError
+from nemoguardrails.exceptions import PromptTooLongError, ToolConversationTooLongError
 from nemoguardrails.llm.filters import (
     co_v2,
     colang,
@@ -286,6 +286,14 @@ class LLMTaskManager:
 
         return len(text)
 
+    def validate_message_length(self, task: Union[str, Task], messages: List[dict]) -> None:
+        """Check a prompt assembled after rendering without dropping any messages."""
+        limit = get_prompt(self.config, task).max_length
+        if limit is not None:
+            length = self._get_messages_text_length(messages)
+            if length > limit:
+                raise PromptTooLongError(length, limit)
+
     def _get_tool_conversation_length(self, messages: List[dict]) -> int:
         """Measure serialized message characters without counting inline image payloads.
 
@@ -363,7 +371,7 @@ class LLMTaskManager:
             task_prompt = self._render_string(prompt.content, context=context, events=events)
             while prompt.max_length is not None and len(task_prompt) > prompt.max_length:
                 if not events:
-                    raise Exception(f"Prompt exceeds max length of {prompt.max_length} characters even without history")
+                    raise PromptTooLongError(len(task_prompt), prompt.max_length)
                 # Remove events from the beginning of the history until the prompt fits.
                 events = events[1:]
                 task_prompt = self._render_string(prompt.content, context=context, events=events)
@@ -385,7 +393,7 @@ class LLMTaskManager:
             task_prompt_length = self._get_messages_text_length(task_messages)
             while prompt.max_length is not None and task_prompt_length > prompt.max_length:
                 if not events:
-                    raise Exception(f"Prompt exceeds max length of {prompt.max_length} characters even without history")
+                    raise PromptTooLongError(task_prompt_length, prompt.max_length)
                 # Remove events from the beginning of the history until the prompt fits.
                 events = events[1:]
                 if prompt.messages is not None:

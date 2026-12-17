@@ -745,6 +745,29 @@ def _http_response(payload=None, *, status: int = 200, body: str | None = None) 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", [NIM_ENDPOINT, CUSTOM_ENDPOINT])
+async def test_gliner_masks_boundary_span_using_original_offsets(endpoint):
+    from nemoguardrails.library.gliner.actions import gliner_mask_pii
+
+    settings = {"server_endpoint": endpoint, "chunk_length": 16, "overlap": 8}
+    config = RailsConfig.from_content(config={"rails": {"config": {"gliner": settings}}})
+    text = "café number: Alice arrived"
+    start = text.index("Alice")
+    if endpoint == NIM_ENDPOINT:
+        response = _wrap_in_chat_completions({"entities": [{"start": start, "end": start + 5, "label": "person"}]})
+    else:
+        response = {"entities": [{"start_position": start, "end_position": start + 5, "suggested_label": "person"}]}
+    client = RecordingHTTPClient([_http_response(response)])
+    result = await gliner_mask_pii(source="input", text=text, config=config, http_client=client)
+    assert result.transform_text["user_message"] == "café number: [PERSON] arrived"
+    (request,) = client.requests
+    payload = request.json
+    assert (payload["messages"][0]["content"] if endpoint == NIM_ENDPOINT else payload["text"]) == text
+    assert (payload["chunk_length"], payload["overlap"]) == (16, 8)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_gliner_request_chat_completions_normalizes_entities():
     """NIM (chat completions) endpoint: unwraps the envelope and renames entity fields."""
     from nemoguardrails.library.gliner.request import gliner_request

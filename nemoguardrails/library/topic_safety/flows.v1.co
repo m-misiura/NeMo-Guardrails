@@ -9,7 +9,10 @@ define flow topic safety check input
   $on_topic = not $response.is_blocked
 
   if not $on_topic
-    if $config.enable_rails_exceptions
+    $refusal_message = $response.metadata.get("refusal_message")
+    if $refusal_message
+      create event BotMessage(text=$refusal_message)
+    else if $config.enable_rails_exceptions
       create event TopicSafetyCheckInputException(message="Input not allowed. The input was blocked by the 'topic safety check input $model='{$model}'' flow.")
     else
       bot refuse to respond

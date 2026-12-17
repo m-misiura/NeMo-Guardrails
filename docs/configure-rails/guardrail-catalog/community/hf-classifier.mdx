@@ -33,7 +33,7 @@ With either affected version, this rail raises an error before automatic text-cl
 windowing, or during pipeline initialization when token classification has `stride` configured
 (including `0`). The error identifies the incompatible versions and explains how to upgrade.
 Short text-classification inputs and explicitly truncated inputs retain their native behavior.
-Remote backends do not check the locally installed tokenizer version.
+Remote windowing uses original text offsets and checks each slice independently. It does not use tokenizer overflow output.
 
 From a source checkout, you can apply the same exclusion with the rail-local constraints file:
 
@@ -44,7 +44,7 @@ uv pip install transformers torch -c nemoguardrails/library/hf_classifier/constr
 The constraints file only restricts versions during this explicit installation. It does
 not install packages by itself or change the project's default or `all` dependencies.
 
-For **remote** backends, a running inference server is required. No additional Python dependencies are needed.
+For **remote** backends, a running inference server is required. Single-request inference needs no additional packages. Optional client-side windowing uses the `tokenizers` package and a local copy of the endpoint's `tokenizer.json`.
 
 Colang 2.x requires an explicit import in your Colang file (e.g., `config.co`):
 
@@ -118,7 +118,7 @@ For remote servers, send a test request and inspect the response.
 |--------|------|---------|-------------|
 | `task` | string | `text-classification` | Pipeline task type. Use `token-classification` for NER models. |
 | `parameters` | dict | `{}` | Kwargs forwarded to `transformers.pipeline()`. |
-| `parameters.max_windows` | integer | `128` | Positive maximum number of automatic text-classification windows per input. Inputs exceeding the budget raise an error before inference. Does not apply to token classification or explicit truncation. |
+| `parameters.max_windows` | integer | `128` | Positive maximum number of automatic text-classification windows per input. The rail blocks inputs that exceed this budget before inference. Does not apply to token classification or explicit truncation. |
 
 #### Long Local Inputs
 
@@ -172,9 +172,12 @@ token sequence. Missing or changed tokens raise an error instead of accepting a 
 classification. This check does not change the native token-classification pipeline.
 
 Automatic text-classification windowing permits at most `parameters.max_windows` windows
-per input (default `128`). It rejects inputs exceeding that budget before overflow
-tokenization or inference; it does not silently truncate them. Increase the positive
-integer budget to allow longer inputs. The cap bounds model forward passes, but the
+per input (default `128`). The first window holds the model's token limit minus special
+tokens. Each additional window adds that many tokens minus the overlap. For example,
+two windows with 30 content tokens each and a 7-token overlap cover 53 content tokens.
+
+If the input needs more windows, the rail blocks it before inference. Shorten the text
+or increase `parameters.max_windows`. The cap bounds model forward passes, but the
 initial tokenization still reads the full input and allocates storage proportional to
 its length. Apply a request-size limit before invoking the rail when you also need to
 bound tokenization work and memory.
@@ -183,7 +186,6 @@ Calls sharing the cached text pipeline are serialized to avoid tokenizer races, 
 short inputs. The window cap limits inference work per call, but does not guarantee latency;
 choose a budget appropriate to your model, hardware, and serving requirements.
 Unsupported tokenizers, invalid settings and inference failures still raise errors.
-Remote backends retain their server's input-length behavior.
 
 **Remote engine fields (vllm, kserve, fms)**
 
@@ -196,6 +198,38 @@ Remote backends retain their server's input-length behavior.
 | `parameters.ca_cert` | string | `null` | CA bundle path for custom CAs. |
 | `parameters.client_cert` | string | `null` | Client certificate path for mTLS. |
 | `parameters.client_key` | string | `null` | Client key path for mTLS. Requires `client_cert`. |
+| `parameters.tokenizer_path` | string | unset | Local path to the exact fast tokenizer JSON used by the endpoint. Set together with `max_length`. |
+| `parameters.max_length` | integer | unset | Effective endpoint limit in tokens, including special tokens. |
+| `parameters.stride` | integer | smaller of 32 or one quarter of content capacity | Minimum tokens repeated between windows. Zero disables overlap. |
+| `parameters.max_windows` | integer | `128` | Maximum windows to send for one check. |
+
+### Remote text classification with overlapping windows
+
+By default, NeMo Guardrails sends the complete text in one request. An endpoint can silently
+truncate that request. For a vLLM, KServe, or FMS sequence classifier with a known input
+limit, add these parameters to its named classifier configuration.
+
+```yaml
+parameters:
+  tokenizer_path: /models/classifier/tokenizer.json
+  max_length: 512
+  stride: 32
+  max_windows: 8
+```
+
+Use the endpoint's effective limit after any server-side cap. The tokenizer file and
+preprocessing must match the server. Restart after replacing the file. NeMo Guardrails
+cannot infer the remote limit or detect a server that silently truncates at a lower limit.
+Use this mode only for text classification where any matching window should trigger the
+rail. Keep token labeling and span aggregation with the server.
+
+With two special tokens, the first request holds up to 510 content tokens and each later request
+adds up to 478. Eight requests cover up to 3,856 content tokens. The client can shorten a
+window or extend overlap to keep characters and words intact. It verifies that
+re-tokenizing each original text slice reproduces its intended token IDs before sending
+any request. If the text exceeds the window budget or the slices cannot preserve coverage,
+the check blocks. Each window uses the configured HTTP timeout and retry policy.
+Overlap helps with short spans across boundaries. It cannot preserve arbitrary long-range context.
 
 ### Input Rails
 
@@ -333,7 +367,16 @@ rails:
 ## Return Value
 
 Actions return `RailOutcome.allow()` or `RailOutcome.block()` for input and output checks.
-A triggered retrieval check returns a transform outcome that clears all retrieved chunks.
+A matching label on a retrieval check returns a transform outcome that clears all retrieved chunks.
+
+When a window budget is exceeded, coverage cannot be preserved for remote text slices, or the remote endpoint returns HTTP 413,
+all three actions return `RailOutcome.block()` with `metadata["code"]` set to `"capacity_exceeded"`.
+The action's `reason` describes the window budget, coverage failure, or HTTP status.
+Retrieval stops before generation.
+For input and output checks, both `IORails` and `LLMRails` return a message asking for
+shorter text in `content`, even when `enable_rails_exceptions` is enabled.
+`IORails` also includes the action's `reason` in the check result.
+
 Triggered labels and scores are logged at `INFO` level:
 
 ```text

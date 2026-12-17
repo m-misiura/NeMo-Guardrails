@@ -59,6 +59,25 @@ def test_multiple_topics_and_ties():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode, expected_score", [("allowlist", 0.0), ("blocklist", 1.0)])
+async def test_topic_windows_check_the_tail_and_enforce_budget(topic_provider, mode, expected_score):
+    tokenizers = pytest.importorskip("tokenizers")
+    tokenizer = tokenizers.Tokenizer(tokenizers.models.WordLevel({"coffee": 0, "tea": 1}))
+    tokenizer.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
+    config = topic_config(mode=mode, examples={"coffee": ["coffee"]}, max_windows=2)
+    settings = config.rails.config.embedding_topic_detector["default"]
+    settings._runtime.embedding.windowing = (tokenizer, 4)
+    topic_provider.vectors.update({"tea tea tea tea": [0, 1], " tea coffee": [1, 0]})
+    text = "tea tea tea tea coffee"
+    result = await embedding_topic_check("input", text, config, policy="default")
+    assert result.is_blocked and result.metadata["score"] == expected_score
+    assert topic_provider.calls[-1] == ("tea tea tea tea", " tea coffee")
+    result = await embedding_topic_check("input", text + " tea tea tea", config, policy="default")
+    assert result.is_blocked and result.metadata["code"] == "capacity_exceeded"
+    assert len(topic_provider.calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_blocklist_exact_match_at_one(topic_provider):
     topic_provider.vectors["coffee"] = [1, 1]
     config = topic_config(mode="blocklist", threshold=1.0, examples={"coffee": ["coffee"]})

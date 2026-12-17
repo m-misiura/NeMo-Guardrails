@@ -66,6 +66,7 @@ from nemoguardrails.library.hf_classifier.backends import (
     _PipelineLoading,
     get_backend,
 )
+from nemoguardrails.library.utils.windowing import WindowLimitExceeded
 from nemoguardrails.rails.llm.config import (
     HFClassifierConfig,
     LocalHFClassifierConfig,
@@ -157,6 +158,19 @@ class TestConfig:
     def test_aggregation_accepts_token_classification(self):
         c = _local(task="token-classification", parameters={"aggregation_strategy": "simple"})
         assert c.parameters["aggregation_strategy"] == "simple"
+
+    @pytest.mark.parametrize(
+        "parameters",
+        [
+            {"max_length": 6},
+            {"tokenizer_path": "tokenizer.json"},
+            {"tokenizer_path": "tokenizer.json", "max_length": 6, "stride": 6},
+            {"tokenizer_path": "tokenizer.json", "max_length": 6, "max_windows": True},
+        ],
+    )
+    def test_invalid_remote_windows(self, parameters):
+        with pytest.raises(ValidationError):
+            _remote(parameters=parameters)
 
     def test_remote_has_no_aggregation(self):
         assert "aggregation_strategy" not in RemoteHFClassifierConfig.model_fields
@@ -1038,6 +1052,86 @@ class TestBackendCaching:
         assert a is not b
 
 
+@pytest.fixture
+def wordpiece():
+    tokenizers = pytest.importorskip("tokenizers")
+    vocabulary = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", *[f"w{i}" for i in range(30)], "café", "危", "##x"]
+    backend = tokenizers.Tokenizer(
+        tokenizers.models.WordPiece(dict(zip(vocabulary, range(len(vocabulary)))), unk_token="[UNK]")
+    )
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
+    backend.decoder = tokenizers.decoders.WordPiece()
+    backend.post_processor = tokenizers.processors.TemplateProcessing(
+        single="[CLS] $A [SEP]", special_tokens=[("[CLS]", 2), ("[SEP]", 3)]
+    )
+    return backend
+
+
+@pytest.fixture
+def remote_windows(tmp_path, wordpiece):
+    path = tmp_path / "tokenizer.json"
+    wordpiece.enable_truncation(max_length=6)
+    wordpiece.save(str(path))
+    return {"tokenizer_path": str(path), "max_length": 6, "stride": 1, "max_windows": 3}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_window", [None, 0, 1, 2])
+async def test_remote_windows_preserve_text_and_apply_threshold_to_every_window(remote_windows, blocked_window):
+    config = _rails_cfg("t", _remote(parameters=remote_windows))
+    client = RecordingHTTPClient()
+    for index in range(3):
+        score = 0.5 if index == blocked_window else 0.1
+        payload = {"data": [{"label": "toxic", "probs": [score]}]}
+        client.add_response(HTTPResponse(status_code=200, content=json.dumps(payload).encode()))
+    text = "w0 w1 café 危  w4 w5 w6 w7 w8 w9"
+    outcome = await hf_classifier_check_input("t", config=config, text=text, http_client=client)
+    assert outcome.is_blocked == (blocked_window is not None)
+    assert [request.json["input"] for request in client.requests] == ["w0 w1 café 危", " 危  w4 w5 w6", " w6 w7 w8 w9"]
+
+
+def test_byte_windows_keep_multibyte_characters_intact():
+    tokenizers = pytest.importorskip("tokenizers")
+    from nemoguardrails.library.utils.windowing import text_windows
+
+    alphabet = tokenizers.pre_tokenizers.ByteLevel.alphabet()
+    tokenizer = tokenizers.Tokenizer(tokenizers.models.BPE({c: i for i, c in enumerate(alphabet)}, []))
+    tokenizer.pre_tokenizer = tokenizers.pre_tokenizers.ByteLevel(add_prefix_space=False)
+    assert text_windows("abc界def", tokenizer, 5, 3, stride=1) == ["abc", "c界d", "def"]
+
+
+@pytest.mark.asyncio
+async def test_remote_windows_overlap_whole_wordpieces(remote_windows):
+    client = RecordingHTTPClient([HTTPResponse(status_code=200, content=b'{"predictions": [0]}') for _ in range(2)])
+    backend = KServeBackend(_remote(engine="kserve", parameters=remote_windows), http_client=client)
+    await backend.classify("w0 w1 w2x w3 w4")
+    assert [request.json["instances"] for request in client.requests] == [["w0 w1 w2x"], [" w2x w3 w4"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [b'{"predictions": []}', b'{"predictions": [{"toxic": "NaN"}]}'])
+async def test_remote_window_missing_prediction_does_not_allow_prefix(remote_windows, invalid):
+    client = RecordingHTTPClient(
+        [
+            HTTPResponse(status_code=200, content=b'{"predictions": [0]}'),
+            HTTPResponse(status_code=200, content=invalid),
+        ]
+    )
+    backend = KServeBackend(_remote(engine="kserve", parameters=remote_windows), http_client=client)
+    with pytest.raises(ValueError, match="prediction"):
+        await backend.classify("w0 " * 5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text, reason", [("w0 " * 11, "4 windows"), ("w0xxx w3 w4", "token sequence")])
+async def test_unverifiable_remote_windows_reject_before_http(remote_windows, text, reason):
+    config = _rails_cfg("t", _remote(parameters=remote_windows))
+    client = RecordingHTTPClient()
+    result = await hf_classifier_check_retrieval("t", config=config, text=text, http_client=client)
+    assert result.is_blocked and reason in result.reason
+    assert not client.requests
+
+
 class TestLocalPipeline:
     """Offline pipeline checks with tiny models; other tests need no HF dependencies."""
 
@@ -1051,18 +1145,9 @@ class TestLocalPipeline:
         self.chunking = chunking
 
     @pytest.fixture
-    def tokenizer(self):
-        vocabulary = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", *[f"w{i}" for i in range(30)], "café", "危"]
-        backend = self.tokenizers.Tokenizer(
-            self.tokenizers.models.WordPiece(dict(zip(vocabulary, range(len(vocabulary)))), unk_token="[UNK]")
-        )
-        backend.pre_tokenizer = self.tokenizers.pre_tokenizers.Whitespace()
-        backend.decoder = self.tokenizers.decoders.WordPiece()
-        backend.post_processor = self.tokenizers.processors.TemplateProcessing(
-            single="[CLS] $A [SEP]", special_tokens=[("[CLS]", 2), ("[SEP]", 3)]
-        )
+    def tokenizer(self, wordpiece):
         return self.transformers.PreTrainedTokenizerFast(
-            tokenizer_object=backend,
+            tokenizer_object=wordpiece,
             unk_token="[UNK]",
             pad_token="[PAD]",
             cls_token="[CLS]",
@@ -1199,7 +1284,7 @@ class TestLocalPipeline:
             reconstructed.reverse()
         assert reconstructed == chunked.tokenizer.encode(text, add_special_tokens=False)
 
-    @pytest.mark.parametrize("damage", ["missing_tail", "missing_middle", "changed_tail"])
+    @pytest.mark.parametrize("damage", ["missing_tail", "missing_middle", "changed_tail", "extra_window"])
     @pytest.mark.parametrize("batch_size", [1, 2])
     def test_incomplete_window_coverage_fails_before_inference(self, classifiers, monkeypatch, damage, batch_size):
         _, chunked = classifiers
@@ -1207,6 +1292,9 @@ class TestLocalPipeline:
         tokenize = tokenizer_type.__call__
 
         def incomplete(tokenizer, text, **kwargs):
+            if kwargs.get("return_overflowing_tokens") and damage == "extra_window":
+                # More overlap than requested produces four windows instead of three.
+                return tokenize(tokenizer, text, **{**kwargs, "stride": 20})
             if kwargs.get("return_overflowing_tokens") and damage == "changed_tail":
                 text = text.replace("w24", "w23")
             encoded = tokenize(tokenizer, text, **kwargs)
@@ -1219,8 +1307,10 @@ class TestLocalPipeline:
 
         monkeypatch.setattr(tokenizer_type, "__call__", incomplete)
         with mock.patch.object(chunked, "_forward") as forward:
-            with pytest.raises(ValueError, match="complete input token sequence"):
-                chunked(" ".join(["w0"] * 59 + ["w24"]), batch_size=batch_size)
+            error = WindowLimitExceeded if damage == "extra_window" else ValueError
+            message = "4 windows" if damage == "extra_window" else "complete input token sequence"
+            with pytest.raises(error, match=message):
+                chunked(" ".join(["w0"] * 59 + ["w24"]), batch_size=batch_size, max_windows=3)
         forward.assert_not_called()
 
     @pytest.mark.asyncio
@@ -1454,10 +1544,12 @@ class TestLocalPipeline:
         backend = backends_mod.LocalBackend(cfg)
         assert await backend.classify(" ".join(["w0"] * 53))
         with mock.patch.object(pipe, "_forward") as forward:
-            with pytest.raises(ValueError, match="exceeds max_windows"):
-                await hf_classifier_check_input(
-                    context={"user_message": " ".join(["w0"] * 54)}, config=config, classifier="test"
-                )
+            for action in (hf_classifier_check_input, hf_classifier_check_output, hf_classifier_check_retrieval):
+                outcome = await action(text=" ".join(["w0"] * 54), config=config, classifier="test")
+                assert outcome.is_blocked and not outcome.failed
+                assert outcome.metadata["code"] == "capacity_exceeded"
+                assert "3 windows" in outcome.reason and "max_windows=2" in outcome.reason
+                assert "w0" not in outcome.reason
         forward.assert_not_called()
 
     @pytest.mark.asyncio

@@ -4,13 +4,15 @@ flow alignscore check facts
   This output rail must be enabled explicitly per output message by setting
   the $check_facts context variable to True.
   """
+  global $check_facts
   if $check_facts == True
-    global $check_facts
     $check_facts = False
 
     $response = await AlignscoreCheckFactsAction
     if $response.is_blocked
-      if $system.config.enable_rails_exceptions
+      if $response.metadata.get("refusal_message")
+        bot say $response.metadata["refusal_message"]
+      else if $system.config.enable_rails_exceptions
         send AlignScoreCheckFactRailException(message="Fact check failed. The accuracy of the previous answer was below the required threshold.")
       else
         bot inform answer unknown

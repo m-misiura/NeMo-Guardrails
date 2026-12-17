@@ -118,12 +118,12 @@ async def test_jailbreak_detection_blocks_oversized_input_despite_provider_allow
             "llmrails": {
                 "status": "blocked",
                 "rail": "jailbreak detection model",
-                "content": "I'm sorry, I can't respond to that.",
+                "content": "The text is too long to check. Please shorten it and try again.",
             },
             "iorails": {
                 "status": "blocked",
                 "rail": "jailbreak detection model",
-                "content": "I'm sorry, I can't respond to that.",
+                "content": "The text is too long to check. Please shorten it and try again.",
             },
         }
     )

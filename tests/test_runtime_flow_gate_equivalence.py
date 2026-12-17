@@ -33,6 +33,7 @@ from nemoguardrails.guardrails.compiled_rail import (
     unservable_reason,
 )
 from nemoguardrails.guardrails.iorails import REFUSAL_MESSAGE, IORails
+from nemoguardrails.http import HTTPResponse
 from nemoguardrails.manifests import (
     RailDirection,
     all_rail_manifests,
@@ -42,6 +43,7 @@ from nemoguardrails.manifests import (
     resolve_import_ref,
 )
 from nemoguardrails.rails.llm.options import GenerationResponse
+from nemoguardrails.testing import RecordingHTTPClient
 from nemoguardrails.types import LLMResponse, ToolCall, ToolCallFunction
 from tests.llama_guard_fixtures import (
     LLAMA_GUARD_SAFE_POLICY_VIOLATIONS,
@@ -55,7 +57,9 @@ NORMAL_OUTPUT = "NORMAL OUTPUT"
 REFUSAL = "I'm sorry, I can't respond to that."
 ANSWER_UNKNOWN = "I don't know the answer to that."
 CLEANLAB_WARNING_SUFFIX = "\nCAUTION: THIS ANSWER HAS BEEN FLAGGED AS POTENTIALLY UNTRUSTWORTHY"
+CAPACITY_MESSAGE = "The text is too long to check. Please shorten it and try again."
 RENDERED_BLOCK_MESSAGES = {
+    CAPACITY_MESSAGE,
     "The retrieved sources for this question appeared oversized or padded. I'm not using them to avoid context manipulation.",
     "Your message appears oversized or padded with repetitive content. Please send a shorter message focused on your question.",
     "I will not engage in any abusive_or_harmful behavior.",
@@ -1481,6 +1485,15 @@ FIXTURES = [
     ),
     *_rail_outcome_cases(HF_CLASSIFIER_INPUT, include_exception_case=True),
     *_rail_outcome_cases(HF_CLASSIFIER_OUTPUT, include_exception_case=True),
+    _case(
+        "hf_classifier_retrieval_over_window_budget",
+        HF_CLASSIFIER_RETRIEVAL,
+        RailOutcome.block(metadata={"refusal_message": CAPACITY_MESSAGE}),
+        ObservableOutcome.REFUSAL,
+        FlowDecision.BLOCK,
+        context={"relevant_chunks": RELEVANT_CHUNKS},
+        expected_content=CAPACITY_MESSAGE,
+    ),
     _case(
         "hf_classifier_retrieval_allows_true",
         HF_CLASSIFIER_RETRIEVAL,
@@ -2941,6 +2954,52 @@ def test_runtime_flow_gate_matches_rail_outcome(case: FlowEquivalenceCase):
         assert response == {"role": "assistant", "content": case.expected_content}
     if case.expected_output_data is not None:
         assert output_data == case.expected_output_data
+
+
+@pytest.mark.parametrize(
+    "module, flow, flag",
+    [
+        ("self_check.facts", "self check facts", "check_facts"),
+        ("factchecking.align_score", "alignscore check facts", "check_facts"),
+        ("hallucination", "self check hallucination", "check_hallucination"),
+    ],
+)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_colang_2_optional_output_rail_capacity_block(module, flow, flag, enabled):
+    config = RailsConfig.from_content(
+        config={
+            "colang_version": "2.x",
+            "models": [],
+            "prompts": [{"task": f"self_{flag}", "content": "Check the answer.", "max_length": 5}],
+        },
+        colang_content=f"""
+            import core
+            import llm
+            import guardrails
+            import nemoguardrails.library.{module}
+
+            flow output rails $output_text
+              global ${flag}
+              ${flag} = {enabled}
+              global $relevant_chunks
+              $relevant_chunks = "evidence"
+              global $_last_bot_prompt
+              $_last_bot_prompt = "prompt"
+              {flow}
+
+            flow main
+              activate llm continuation
+              user said something
+              bot say "{NORMAL_OUTPUT}"
+        """,
+    )
+    config.rails.config.fact_checking.fallback_to_self_check = True
+    config.rails.config.fact_checking.parameters["endpoint"] = "https://alignscore.example"
+    chat = TestChat(config, llm_completions=["One", "Two"])
+    if flow == "alignscore check facts":
+        chat.app.register_action_param("http_client", RecordingHTTPClient([HTTPResponse(status_code=503)]))
+    chat >> USER_INPUT
+    chat << (CAPACITY_MESSAGE if enabled else NORMAL_OUTPUT)
 
 
 @pytest.mark.parametrize(

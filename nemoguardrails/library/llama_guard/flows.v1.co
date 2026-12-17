@@ -8,7 +8,10 @@ define flow llama guard check input
   $llama_guard_policy_violations = $response.metadata["policy_violations"]
 
   if not $allowed
-    if $config.enable_rails_exceptions
+    $refusal_message = $response.metadata.get("refusal_message")
+    if $refusal_message
+      create event BotMessage(text=$refusal_message)
+    else if $config.enable_rails_exceptions
       create event LlamaGuardInputRailException(message="Input not allowed. The input was blocked by the 'llama guard check input' flow. Please ensure your input meets the required criteria.")
     else
       bot refuse to respond
@@ -20,7 +23,11 @@ define flow llama guard check output
   $llama_guard_policy_violations = $response.metadata["policy_violations"]
 
   if not $allowed
-    if $config.enable_rails_exceptions
+    $refusal_message = $response.metadata.get("refusal_message")
+    if $refusal_message
+      $skip_output_rails = True
+      create event BotMessage(text=$refusal_message)
+    else if $config.enable_rails_exceptions
       create event LlamaGuardOutputRailException(message="Output not allowed. The output was blocked by the 'llama guard check output' flow. Please ensure your output meets the required criteria.")
     else
       bot refuse to respond

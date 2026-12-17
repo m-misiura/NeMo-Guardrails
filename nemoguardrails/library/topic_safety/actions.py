@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 from nemoguardrails.actions.actions import action
 from nemoguardrails.actions.rail_outcome import RailOutcome
 from nemoguardrails.context import llm_call_info_var
+from nemoguardrails.library.utils.limits import block_oversized_input
 from nemoguardrails.llm.cache import CacheInterface
 from nemoguardrails.llm.cache.utils import (
     CacheEntry,
@@ -44,6 +45,7 @@ TOPIC_SAFETY_TEMPERATURE = 0.01
 
 
 @action()
+@block_oversized_input()
 async def topic_safety_check_input(
     llms: Dict[str, LLMModel],
     llm_task_manager: LLMTaskManager,
@@ -111,6 +113,7 @@ async def topic_safety_check_input(
     messages.append({"type": "system", "content": system_prompt})
     messages.extend(conversation_history)
     messages.append({"type": "user", "content": user_input})
+    llm_task_manager.validate_message_length(task, messages)
 
     cache = model_caches.get(model_name) if model_caches else None
 

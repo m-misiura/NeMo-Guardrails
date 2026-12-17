@@ -5,7 +5,11 @@ define flow self check output
   $response = execute self_check_output
 
   if $response.is_blocked
-    if $config.enable_rails_exceptions
+    $refusal_message = $response.metadata.get("refusal_message")
+    if $refusal_message
+      $skip_output_rails = True
+      create event BotMessage(text=$refusal_message)
+    else if $config.enable_rails_exceptions
       create event OutputRailException(message="Output not allowed. The output was blocked by the 'self check output' flow.")
     else
       bot refuse to respond

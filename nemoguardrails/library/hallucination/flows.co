@@ -4,13 +4,16 @@ flow bot inform answer unknown
 flow hallucination warning
   """Warning rail for hallucination."""
   bot said something
+  global $hallucination_warning
   if $hallucination_warning == True
     $hallucination_response = await SelfCheckHallucinationAction()
-    global $hallucination_warning
     $hallucination_warning = False
 
     if $hallucination_response.is_blocked
-      bot inform answer prone to hallucination
+      if $hallucination_response.metadata.get("refusal_message")
+        bot say $hallucination_response.metadata["refusal_message"]
+      else
+        bot inform answer prone to hallucination
 
 flow bot inform answer prone to hallucination
   bot say "The previous answer is prone to hallucination and may not be accurate. Please double check the answer using additional sources."
@@ -19,13 +22,15 @@ flow bot inform answer prone to hallucination
 
 flow self check hallucination
   """Output rail for checking hallucinations."""
+  global $check_hallucination
   if $check_hallucination == True
     $hallucination_response = await SelfCheckHallucinationAction()
-    global $check_hallucination
     $check_hallucination = False
 
     if $hallucination_response.is_blocked
-      if $system.config.enable_rails_exceptions
+      if $hallucination_response.metadata.get("refusal_message")
+        bot say $hallucination_response.metadata["refusal_message"]
+      else if $system.config.enable_rails_exceptions
         send SelfCheckHallucinationRailException(message="Hallucination detected. The previous answer may not be accurate")
       else
         bot inform answer unknown

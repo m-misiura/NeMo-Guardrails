@@ -29,6 +29,7 @@ import pytest_asyncio
 
 from nemoguardrails.guardrails.iorails import REFUSAL_MESSAGE, IORails
 from nemoguardrails.rails.llm.config import RailsConfig
+from nemoguardrails.rails.llm.options import RailStatus, RailType
 from tests.guardrails.async_helpers import started_iorails
 from tests.guardrails.model_helpers import install_model_http_mock
 from tests.guardrails.test_tool_rails_iorails import _tool_call_payload
@@ -161,6 +162,23 @@ async def output_undeclared_iorails():
 async def input_iorails():
     async with started_iorails(TOOL_RESULT_CONFIG) as engine:
         yield engine
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config, rail_type", [(TOOL_CALL_CONFIG, RailType.TOOL_CALL), (TOOL_RESULT_CONFIG, RailType.TOOL_RESULT)]
+)
+async def test_oversized_prompt_blocks_before_judge_call(config, rail_type):
+    limited = {**config, "prompts": [{**config["prompts"][0], "max_length": 5}]}
+    messages = _tool_result_conversation("private result")
+    if rail_type == RailType.TOOL_CALL:
+        messages = messages[:-1]
+    async with started_iorails(limited) as rails:
+        judge = _inject_forbidden_transport(rails, "llama_guard")
+        result = await rails.check_async(messages, rail_types=[rail_type])
+    assert result.status == RailStatus.BLOCKED
+    assert result.content == "The text is too long to check. Please shorten it and try again."
+    judge.assert_not_called()
 
 
 class TestToolSafetyCheckOutput:

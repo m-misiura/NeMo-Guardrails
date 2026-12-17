@@ -29,6 +29,8 @@ from nemoguardrails.library.utils.language_detection import (
 from nemoguardrails.library.utils.language_detection import (
     get_refusal_message as _get_refusal_message,
 )
+from nemoguardrails.library.utils.limits import block_oversized_input
+from nemoguardrails.library.utils.prompt_windows import parse_judge_verdict, render_prompt_windows
 from nemoguardrails.llm.cache import CacheInterface
 from nemoguardrails.llm.cache.utils import (
     CacheEntry,
@@ -50,6 +52,7 @@ def _get_reasoning_enabled(llm_task_manager: LLMTaskManager) -> bool:
 
 
 @action()
+@block_oversized_input(policy_violations=None)
 async def content_safety_check_input(
     llms: Dict[str, LLMModel],
     llm_task_manager: LLMTaskManager,
@@ -59,14 +62,49 @@ async def content_safety_check_input(
     model_caches: Optional[Dict[str, CacheInterface]] = None,
     **kwargs,
 ) -> RailOutcome:
+    context = context or {}
+    return await _check_content_safety(
+        llms,
+        llm_task_manager,
+        model_name or context.get("model"),
+        model_caches,
+        {"user_input": user_message if user_message is not None else context.get("user_message", "")},
+    )
+
+
+@action()
+@block_oversized_input(policy_violations=None)
+async def content_safety_check_output(
+    llms: Dict[str, LLMModel],
+    llm_task_manager: LLMTaskManager,
+    model_name: Optional[str] = None,
+    context: Optional[dict] = None,
+    user_message: Optional[str] = None,
+    bot_message: Optional[str] = None,
+    model_caches: Optional[Dict[str, CacheInterface]] = None,
+    **kwargs,
+) -> RailOutcome:
+    context = context or {}
+    return await _check_content_safety(
+        llms,
+        llm_task_manager,
+        model_name or context.get("model"),
+        model_caches,
+        {
+            "user_input": user_message if user_message is not None else context.get("user_message", ""),
+            "bot_response": bot_message if bot_message is not None else context.get("bot_message", ""),
+        },
+    )
+
+
+async def _check_content_safety(
+    llms: Dict[str, LLMModel],
+    llm_task_manager: LLMTaskManager,
+    model_name: Optional[str],
+    model_caches: Optional[Dict[str, CacheInterface]],
+    prompt_context: dict,
+) -> RailOutcome:
     _MAX_TOKENS = 1024
-    user_input = user_message or ""
-
-    if context is not None:
-        if user_message is None:
-            user_input = context.get("user_message", "")
-        model_name = model_name or context.get("model", None)
-
     if model_name is None:
         error_msg = (
             "Model name is required for content safety check, "
@@ -84,42 +122,38 @@ async def content_safety_check_input(
         )
         raise ValueError(error_msg)
 
-    task = f"content_safety_check_input $model={model_name}"
-
-    check_input_prompt = llm_task_manager.render_task_prompt(
-        task=task,
-        context={
-            "user_input": user_input,
-            "reasoning_enabled": _get_reasoning_enabled(llm_task_manager),
-        },
-    )
-
+    direction = "output" if "bot_response" in prompt_context else "input"
+    task = f"content_safety_check_{direction} $model={model_name}"
+    prompt_context["reasoning_enabled"] = _get_reasoning_enabled(llm_task_manager)
+    prompts = render_prompt_windows(llm_task_manager, task, prompt_context)
     stop = llm_task_manager.get_stop_tokens(task=task)
     max_tokens = llm_task_manager.get_max_tokens(task=task)
 
     llm_call_info_var.set(LLMCallInfo(task=task))
-
-    max_tokens = max_tokens or _MAX_TOKENS
-
-    cache = model_caches.get(model_name) if model_caches else None
-
+    # A normalized cache key can merge different whitespace at window boundaries.
+    cache = model_caches.get(model_name) if model_caches and len(prompts) == 1 else None
     if cache:
-        cache_key = create_normalized_cache_key(check_input_prompt)
+        cache_key = create_normalized_cache_key(prompts[0])
         cached_result = get_from_cache_and_restore_stats(cache, cache_key)
         if cached_result is not None:
             log.debug(f"Content safety cache hit for model '{model_name}'")
             return cached_result
 
-    llm_response = await llm_call(
-        llm,
-        check_input_prompt,
-        stop=stop,
-        llm_params={"temperature": 1e-20, "max_tokens": max_tokens},
-    )
-    warn_if_truncated(llm_response, task)
-    result = llm_task_manager.parse_task_output(task, output=llm_response.content)  # type: ignore[reportArgumentType]
-
-    is_safe, *violated_policies = result
+    for index, prompt in enumerate(prompts):
+        if index:
+            llm_call_info_var.set(LLMCallInfo(task=task))
+        llm_response = await llm_call(
+            llm,
+            prompt,
+            stop=stop,
+            llm_params={"temperature": 1e-20, "max_tokens": max_tokens or _MAX_TOKENS},
+        )
+        warn_if_truncated(llm_response, task)
+        is_safe, *violated_policies = parse_judge_verdict(
+            llm_response, lambda text: llm_task_manager.parse_task_output(task, output=text), windowed=len(prompts) > 1
+        )
+        if not is_safe:
+            break
 
     final_result = (
         RailOutcome.allow(metadata={"policy_violations": violated_policies})
@@ -128,7 +162,6 @@ async def content_safety_check_input(
     )
 
     if cache:
-        cache_key = create_normalized_cache_key(check_input_prompt)
         cache_entry: CacheEntry = {
             "result": final_result,
             "llm_stats": extract_llm_stats_for_cache(),
@@ -136,102 +169,6 @@ async def content_safety_check_input(
         }
         cache.put(cache_key, cache_entry)
         log.debug(f"Content safety result cached for model '{model_name}'")
-
-    return final_result
-
-
-@action()
-async def content_safety_check_output(
-    llms: Dict[str, LLMModel],
-    llm_task_manager: LLMTaskManager,
-    model_name: Optional[str] = None,
-    context: Optional[dict] = None,
-    user_message: Optional[str] = None,
-    bot_message: Optional[str] = None,
-    model_caches: Optional[Dict[str, CacheInterface]] = None,
-    **kwargs,
-) -> RailOutcome:
-    _MAX_TOKENS = 1024
-    user_input = user_message or ""
-    bot_response = bot_message or ""
-
-    if context is not None:
-        if user_message is None:
-            user_input = context.get("user_message", "")
-        if bot_message is None:
-            bot_response = context.get("bot_message", "")
-        model_name = model_name or context.get("model", None)
-
-    if model_name is None:
-        error_msg = (
-            "Model name is required for content safety check, "
-            "please provide it as an argument in the config.yml. "
-            "e.g. flow content safety (model_name='llama_guard')"
-        )
-        raise ValueError(error_msg)
-
-    llm = llms.get(model_name, None)
-
-    if llm is None:
-        error_msg = (
-            f"Model {model_name} not found in the list of available models for content safety check. "
-            "Please provide a valid model name."
-        )
-        raise ValueError(error_msg)
-
-    task = f"content_safety_check_output $model={model_name}"
-
-    check_output_prompt = llm_task_manager.render_task_prompt(
-        task=task,
-        context={
-            "user_input": user_input,
-            "bot_response": bot_response,
-            "reasoning_enabled": _get_reasoning_enabled(llm_task_manager),
-        },
-    )
-
-    stop = llm_task_manager.get_stop_tokens(task=task)
-    max_tokens = llm_task_manager.get_max_tokens(task=task)
-
-    llm_call_info_var.set(LLMCallInfo(task=task))
-
-    max_tokens = max_tokens or _MAX_TOKENS
-
-    cache = model_caches.get(model_name) if model_caches else None
-
-    if cache:
-        cache_key = create_normalized_cache_key(check_output_prompt)
-        cached_result = get_from_cache_and_restore_stats(cache, cache_key)
-        if cached_result is not None:
-            log.debug(f"Content safety output cache hit for model '{model_name}'")
-            return cached_result
-
-    llm_response = await llm_call(
-        llm,
-        check_output_prompt,
-        stop=stop,
-        llm_params={"temperature": 1e-20, "max_tokens": max_tokens},
-    )
-    warn_if_truncated(llm_response, task)
-    result = llm_task_manager.parse_task_output(task, output=llm_response.content)  # type: ignore[reportArgumentType]
-
-    is_safe, *violated_policies = result
-
-    final_result = (
-        RailOutcome.allow(metadata={"policy_violations": violated_policies})
-        if is_safe
-        else RailOutcome.block(metadata={"policy_violations": violated_policies})
-    )
-
-    if cache:
-        cache_key = create_normalized_cache_key(check_output_prompt)
-        cache_entry: CacheEntry = {
-            "result": final_result,
-            "llm_stats": extract_llm_stats_for_cache(),
-            "llm_metadata": extract_llm_metadata_for_cache(),
-        }
-        cache.put(cache_key, cache_entry)
-        log.debug(f"Content safety output result cached for model '{model_name}'")
 
     return final_result
 

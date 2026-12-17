@@ -5,7 +5,10 @@ define subflow hf classifier check input
   $response = execute hf_classifier_check_input(classifier=$classifier)
 
   if $response.is_blocked
-    if $config.enable_rails_exceptions
+    $refusal_message = $response.metadata.get("refusal_message")
+    if $refusal_message
+      create event BotMessage(text=$refusal_message)
+    else if $config.enable_rails_exceptions
       create event InputRailException(message="Input blocked by 'hf classifier check input'.")
     else
       bot refuse to respond
@@ -15,7 +18,11 @@ define subflow hf classifier check output
   $response = execute hf_classifier_check_output(classifier=$classifier)
 
   if $response.is_blocked
-    if $config.enable_rails_exceptions
+    $refusal_message = $response.metadata.get("refusal_message")
+    if $refusal_message
+      $skip_output_rails = True
+      create event BotMessage(text=$refusal_message)
+    else if $config.enable_rails_exceptions
       create event OutputRailException(message="Output blocked by 'hf classifier check output'.")
     else
       bot refuse to respond
@@ -23,6 +30,12 @@ define subflow hf classifier check output
 
 define subflow hf classifier check retrieval
   $response = execute hf_classifier_check_retrieval(classifier=$classifier)
+
+  if $response.is_blocked
+    $refusal_message = $response.metadata["refusal_message"]
+    $skip_output_rails = True
+    create event BotMessage(text=$refusal_message)
+    stop
 
   if $response.is_transform
     $relevant_chunks = $response.transform_text["relevant_chunks"]

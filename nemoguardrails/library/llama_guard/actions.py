@@ -20,6 +20,8 @@ from typing import List, Optional, Tuple
 from nemoguardrails.actions import action
 from nemoguardrails.actions.rail_outcome import RailOutcome
 from nemoguardrails.context import llm_call_info_var
+from nemoguardrails.library.utils.limits import block_oversized_input
+from nemoguardrails.library.utils.prompt_windows import parse_judge_verdict, render_prompt_windows
 from nemoguardrails.llm.call import llm_call
 from nemoguardrails.llm.taskmanager import LLMTaskManager
 from nemoguardrails.llm.types import Task
@@ -70,6 +72,7 @@ def parse_llama_guard_response(response: str) -> Tuple[bool, Optional[List[str]]
 
 
 @action()
+@block_oversized_input(policy_violations=None)
 async def llama_guard_check_input(
     llm_task_manager: LLMTaskManager,
     llms: Mapping[str, LLMModel],
@@ -85,24 +88,11 @@ async def llama_guard_check_input(
     context = context or {}
     user_input = user_message if user_message is not None else context.get("user_message")
     llm = _get_llama_guard_model(llms, model_name)
-    check_input_prompt = llm_task_manager.render_task_prompt(
-        task=Task.LLAMA_GUARD_CHECK_INPUT,
-        context={
-            "user_input": user_input,
-        },
-    )
-    stop = llm_task_manager.get_stop_tokens(task=Task.LLAMA_GUARD_CHECK_INPUT)
-
-    # Initialize the LLMCallInfo object
-    llm_call_info_var.set(LLMCallInfo(task=Task.SELF_CHECK_INPUT.value))
-
-    result = (await llm_call(llm, check_input_prompt, stop=stop, llm_params={"temperature": 0.0})).content
-
-    allowed, policy_violations = parse_llama_guard_response(result)
-    return _llama_guard_outcome(allowed, policy_violations)
+    return await _check_llama_guard(llm_task_manager, llm, {"user_input": user_input})
 
 
 @action()
+@block_oversized_input(policy_violations=None)
 async def llama_guard_check_output(
     llm_task_manager: LLMTaskManager,
     llms: Mapping[str, LLMModel],
@@ -120,19 +110,22 @@ async def llama_guard_check_output(
     bot_response = bot_message if bot_message is not None else context.get("bot_message")
     llm = _get_llama_guard_model(llms, model_name)
 
-    check_output_prompt = llm_task_manager.render_task_prompt(
-        task=Task.LLAMA_GUARD_CHECK_OUTPUT,
-        context={
-            "user_input": user_input,
-            "bot_response": bot_response,
-        },
-    )
-    stop = llm_task_manager.get_stop_tokens(task=Task.LLAMA_GUARD_CHECK_OUTPUT)
+    return await _check_llama_guard(llm_task_manager, llm, {"user_input": user_input, "bot_response": bot_response})
 
-    # Initialize the LLMCallInfo object
-    llm_call_info_var.set(LLMCallInfo(task=Task.SELF_CHECK_OUTPUT.value))
 
-    result = (await llm_call(llm, check_output_prompt, stop=stop, llm_params={"temperature": 0.0})).content
+async def _check_llama_guard(llm_task_manager: LLMTaskManager, llm: LLMModel, context: dict) -> RailOutcome:
+    output = "bot_response" in context
+    task = Task.LLAMA_GUARD_CHECK_OUTPUT if output else Task.LLAMA_GUARD_CHECK_INPUT
+    trace_task = Task.SELF_CHECK_OUTPUT if output else Task.SELF_CHECK_INPUT
+    prompts = render_prompt_windows(llm_task_manager, task, context)
+    stop = llm_task_manager.get_stop_tokens(task=task)
 
-    allowed, policy_violations = parse_llama_guard_response(result)
-    return _llama_guard_outcome(allowed, policy_violations)
+    for prompt in prompts:
+        llm_call_info_var.set(LLMCallInfo(task=trace_task.value))
+        response = await llm_call(llm, prompt, stop=stop, llm_params={"temperature": 0.0})
+        allowed, policy_violations = parse_judge_verdict(
+            response, parse_llama_guard_response, windowed=len(prompts) > 1
+        )
+        if not allowed:
+            return _llama_guard_outcome(False, policy_violations)
+    return _llama_guard_outcome(True, None)

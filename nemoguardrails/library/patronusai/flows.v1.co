@@ -8,7 +8,11 @@ define flow patronus lynx check output hallucination
   $reasoning = $patronus_lynx_response.metadata["reasoning"]
 
   if $patronus_lynx_response.is_blocked
-    if $config.enable_rails_exceptions
+    $refusal_message = $patronus_lynx_response.metadata.get("refusal_message")
+    if $refusal_message
+      $skip_output_rails = True
+      create event BotMessage(text=$refusal_message)
+    else if $config.enable_rails_exceptions
       create event PatronusAIHallucinationException(message="Hallucination detected. The previous answer may not be accurate")
     else
       bot inform answer unknown

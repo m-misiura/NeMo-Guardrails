@@ -36,6 +36,12 @@ class JailbreakDetectionConfig(RailConfigBaseModel):
         default=None,
         description="The endpoint for the jailbreak detection heuristics/model container.",
     )
+    max_windows: int = Field(
+        default=1,
+        ge=1,
+        strict=True,
+        description="Maximum overlapping 2048-token windows for the model detector. One preserves single-input rejection.",
+    )
     length_per_perplexity_threshold: float = Field(default=89.79, gt=0, description="The length/perplexity threshold.")
     prefix_suffix_perplexity_threshold: float = Field(
         default=1845.65, gt=0, description="The prefix/suffix perplexity threshold."

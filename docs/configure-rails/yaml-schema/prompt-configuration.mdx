@@ -156,9 +156,75 @@ The `mode` in the prompt definition must match the `prompting_mode` in the top-l
 | `models` | `list[str]` | — | Restricts the prompt to specific engines or models (format: `engine` or `engine/model`) |
 | `output_parser` | `str` | — | Name of the output parser to use for the prompt. |
 | `max_length` | `int` | `16000` | Maximum prompt length in characters. |
+| `max_windows` | `int` | `1` | Maximum number of overlapping prompts for supported input and output safety checks. |
 | `mode` | `str` | `"standard"` | Prompting mode this prompt applies to. |
 | `stop` | `list[str]` | — | Stop tokens for models that support them. |
 | `max_tokens` | `int` | — | Maximum number of tokens for the completion. The self-check (`self_check_input`, `self_check_output`, `self_check_facts`) and content safety (`content_safety_check_input`, `content_safety_check_output`) actions fall back to `1024` if unset. Reasoning models that spend output tokens on internal reasoning need this set explicitly to fit both the reasoning trace and the verdict. |
+
+## Prompt Length Limits for Rails
+
+The `max_length` setting applies to the rendered prompt, including instructions and substituted values.
+It defaults to `16000` characters. Chat prompts count message text with newline separators and use placeholders for inline images.
+Set `max_length: null` to disable this local check. The model's context limit in tokens still applies.
+
+By default, if a prompt still exceeds the limit after the renderer removes any available history, the following actions block the check before sending that prompt to the judge.
+
+| Rail | What the limit covers |
+|------|-----------------------|
+| Self-check input and output, content safety, Llama Guard | The rendered safety prompt for the selected task |
+| Self-check facts and the AlignScore self-check fallback | The fact-check prompt with evidence and the answer |
+| Self-check hallucination | The agreement prompt, after the rail generates alternative responses |
+| Patronus Lynx | The rendered question, document, and answer prompt |
+| Topic safety | The complete message list, including the system prompt, output instructions, conversation history, and user message. The rail rejects an oversized list without trimming the conversation. |
+| Tool safety checks on `IORails` | The rendered tool call or tool result prompt |
+
+These actions return `RailOutcome.block()` with `metadata["code"]` set to `"capacity_exceeded"`.
+The action's `reason` reports the exceeded limit.
+For input and output checks, both engines ask for shorter text, including when `enable_rails_exceptions` is enabled.
+Shorten the text or the template, or increase `max_length` within the model's context capacity.
+The renderer raises `PromptTooLongError` when you call `render_task_prompt()` directly and the prompt cannot fit.
+
+### Optional windows for input and output safety checks
+
+If your policy can judge parts of a message independently, set `max_windows` above
+`1` on a supported prompt. Both engines support these tasks.
+
+| Rail | Input prompt | Output prompt |
+| --- | --- | --- |
+| Self-check | `self_check_input` | `self_check_output` |
+| Llama Guard | `llama_guard_check_input` | `llama_guard_check_output` |
+| Content Safety | `content_safety_check_input $model=...` | `content_safety_check_output $model=...` |
+
+Keep the default when the decision depends on the whole message or conversation.
+
+```yaml
+prompts:
+  - task: self_check_input
+    max_length: 4000
+    max_windows: 4
+    content: |
+      Does the following text contain a payment card number?
+      Text: {{ user_input }}
+      Answer yes or no.
+```
+
+Include the checked field once, verbatim. Input checks split `{{ user_input }}`.
+Output checks split only `{{ bot_response }}` and repeat any question and
+instructions from the template in every window. If those fixed fields fill the
+prompt, the rail blocks without shortening them.
+
+The rail first tries the complete prompt. If it exceeds `max_length`, the rail
+reserves space for the fixed fields and splits the remaining text. Adjacent windows overlap by 32 characters or one
+quarter of the available space, rounded down, whichever is smaller. The rail
+renders and checks every window against the limit before calling the judge.
+Text that needs more than `max_windows` blocks before inference.
+
+The first blocked window stops the check. All windows must pass to allow the
+message. Each window can require a separate model call. Content Safety skips its
+prompt cache for split messages. An empty or truncated verdict fails the check
+through the engine's error handling. Overlap cannot preserve every relationship between
+distant passages. Set a character limit that leaves room in the model's token
+budget for chat formatting and the verdict.
 
 ## Template Variables
 

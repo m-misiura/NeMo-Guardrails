@@ -702,14 +702,14 @@ def _rewriting_vendor_config(rail: RewritingVendorRail) -> dict:
     }
 
 
-def _vendor_checked_messages(rail: RewritingVendorRail) -> list[dict]:
+def _vendor_checked_messages(rail: VendorRail | RewritingVendorRail) -> list[dict]:
     """The conversation each direction's rails are asked about."""
     if rail.direction == "input":
         return [{"role": "user", "content": USER_INPUT}]
     return [{"role": "user", "content": USER_INPUT}, {"role": "assistant", "content": MAIN_OUTPUT}]
 
 
-async def _llmrails_check(config_dict: dict, rail: RewritingVendorRail, client: RecordingHTTPClient):
+async def _llmrails_check(config_dict: dict, rail: VendorRail | RewritingVendorRail, client: RecordingHTTPClient):
     """Run ``check_async`` through LLMRails with *client* standing in for the vendor."""
     config = RailsConfig.from_content(config=config_dict)
     chat = TestChat(config, llm_completions=[MAIN_OUTPUT])
@@ -718,7 +718,9 @@ async def _llmrails_check(config_dict: dict, rail: RewritingVendorRail, client: 
     return await chat.app.check_async(_vendor_checked_messages(rail), rail_types=[RailType(rail.direction)])
 
 
-async def _iorails_check(config_dict: dict, rail: RewritingVendorRail, client: RecordingHTTPClient, monkeypatch):
+async def _iorails_check(
+    config_dict: dict, rail: VendorRail | RewritingVendorRail, client: RecordingHTTPClient, monkeypatch
+):
     """Run ``check_async`` through IORails with *client* standing in for the vendor."""
     monkeypatch.setattr(
         "nemoguardrails.guardrails.rails_manager.create_http_client",
@@ -729,6 +731,24 @@ async def _iorails_check(config_dict: dict, rail: RewritingVendorRail, client: R
 
     async with iorails:
         return await iorails.check_async(_vendor_checked_messages(rail), rail_types=[RailType(rail.direction)])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rail", [r for r in VENDOR_RAILS if r.rail_id.startswith("hf_classifier_")], ids=lambda r: r.rail_id
+)
+@pytest.mark.parametrize("engine", ["vllm", "kserve", "fms"])
+async def test_remote_classifier_413_blocks_on_both_engines(rail, engine, monkeypatch):
+    config = _vendor_config(rail)
+    config["enable_rails_exceptions"] = True
+    config["rails"]["config"]["hf_classifier"]["toxicity"]["engine"] = engine
+    response = _http_response({"error": "private response"}, status_code=413)
+    llm = await _llmrails_check(config, rail, RecordingHTTPClient([response]))
+    io = await _iorails_check(config, rail, RecordingHTTPClient([response]), monkeypatch)
+    assert llm.status == io.status == RailStatus.BLOCKED
+    assert llm.content == io.content == "The text is too long to check. Please shorten it and try again."
+    assert llm.reason is None
+    assert "413" in io.reason and "private" not in io.reason
 
 
 class TestRewritingVendorRailsAgreeAcrossEngines:

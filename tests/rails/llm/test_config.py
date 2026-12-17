@@ -792,6 +792,14 @@ def test_task_prompt_max_length_validation():
     assert "Input should be greater than or equal to 1" in str(excinfo.value)
 
 
+@pytest.mark.parametrize(
+    "task,limit", [("self_check_facts", 100), ("topic_safety_check_input", 100), ("self_check_input", None)]
+)
+def test_prompt_windows_require_supported_input_and_limit(task, limit):
+    with pytest.raises(ValidationError, match="windowing"):
+        TaskPrompt(task=task, content="{{ user_input }}", max_length=limit, max_windows=2)
+
+
 def test_task_prompt_mode_validation():
     prompt = TaskPrompt(task="example_task", content="Test prompt")
     # default mode is "standard"

@@ -422,6 +422,12 @@
           "title": "Examples",
           "type": "object"
         },
+        "max_windows": {
+          "default": 128,
+          "minimum": 1,
+          "title": "Max Windows",
+          "type": "integer"
+        },
         "mode": {
           "default": "allowlist",
           "enum": [
@@ -828,6 +834,13 @@
           "exclusiveMinimum": 0,
           "title": "Length Per Perplexity Threshold",
           "type": "number"
+        },
+        "max_windows": {
+          "default": 1,
+          "description": "Maximum overlapping 2048-token windows for the model detector. One preserves single-input rejection.",
+          "minimum": 1,
+          "title": "Max Windows",
+          "type": "integer"
         },
         "nim_base_url": {
           "anyOf": [
@@ -1422,7 +1435,7 @@
         },
         "parameters": {
           "additionalProperties": true,
-          "description": "Remote backend parameters: 'timeout' (float, seconds), 'verify_ssl' (bool), 'ca_cert'/'client_cert'/'client_key' (str, paths). Note: 'ca_cert' replaces (not extends) system CAs; use a concatenated bundle to include both custom and system CAs.",
+          "description": "Remote backend parameters: 'timeout' (float, seconds), 'verify_ssl' (bool), 'ca_cert'/'client_cert'/'client_key' (str, paths). For sequence classification, set tokenizer_path and max_length to enable local windowing with optional stride and max_windows. Note: 'ca_cert' replaces (not extends) system CAs; use a concatenated bundle to include both custom and system CAs.",
           "title": "Parameters",
           "type": "object"
         },

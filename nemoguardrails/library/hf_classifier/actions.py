@@ -22,6 +22,7 @@ from nemoguardrails.actions import action
 from nemoguardrails.actions.rail_outcome import RailOutcome, TransformTarget
 from nemoguardrails.http import HTTPClient
 from nemoguardrails.library.hf_classifier.backends import get_backend
+from nemoguardrails.library.utils.limits import block_oversized_input
 
 log = logging.getLogger(__name__)
 
@@ -84,10 +85,14 @@ def _extract_text(context: Optional[dict], key: str) -> str:
     return (context.get(key) or "") if context else ""
 
 
-def _hf_classifier_outcome(allowed: bool) -> RailOutcome:
-    if allowed:
-        return RailOutcome.allow()
-    return RailOutcome.block()
+@block_oversized_input()
+async def _hf_classifier_outcome(
+    classifier: str, text: str, config: Any, http_client: HTTPClient | None, *, retrieval: bool = False
+) -> RailOutcome:
+    allowed = await _classify_and_check(classifier, text, config, http_client)
+    if retrieval:
+        return _hf_classifier_retrieval_outcome(allowed)
+    return RailOutcome.allow() if allowed else RailOutcome.block()
 
 
 def _hf_classifier_retrieval_outcome(allowed: bool) -> RailOutcome:
@@ -106,8 +111,7 @@ async def hf_classifier_check_input(
     **kwargs,
 ) -> RailOutcome:
     text = text if text is not None else _extract_text(context, "user_message")
-    allowed = await _classify_and_check(classifier, text, config, http_client)
-    return _hf_classifier_outcome(allowed)
+    return await _hf_classifier_outcome(classifier, text, config, http_client)
 
 
 @action()
@@ -126,8 +130,7 @@ async def hf_classifier_check_output(
     if classifier.startswith("$") and model_name:
         classifier = model_name
     text = text if text is not None else _extract_text(context, "bot_message")
-    allowed = await _classify_and_check(classifier, text, config, http_client)
-    return _hf_classifier_outcome(allowed)
+    return await _hf_classifier_outcome(classifier, text, config, http_client)
 
 
 @action()
@@ -140,5 +143,4 @@ async def hf_classifier_check_retrieval(
     **kwargs,
 ) -> RailOutcome:
     text = text if text is not None else _extract_text(context, "relevant_chunks")
-    allowed = await _classify_and_check(classifier, text, config, http_client)
-    return _hf_classifier_retrieval_outcome(allowed)
+    return await _hf_classifier_outcome(classifier, text, config, http_client, retrieval=True)

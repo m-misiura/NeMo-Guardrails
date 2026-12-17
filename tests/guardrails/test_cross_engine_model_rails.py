@@ -188,6 +188,16 @@ class TestModelRailsAgreeAcrossEngines:
     """Each model-backed rail reaches the same verdict on both engines, for the same completion."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("rail", MODEL_RAILS, ids=[rail.rail_id for rail in MODEL_RAILS])
+    async def test_oversized_prompt_blocks_before_judgment(self, rail: ModelRail):
+        config = _model_config(rail)
+        config["prompts"][0]["max_length"] = 5
+        config["enable_rails_exceptions"] = True
+        expected = "The text is too long to check. Please shorten it and try again."
+        assert await _llmrails_reply(config, rail, rail.allow_reply) == expected
+        assert await _iorails_reply(config, rail, rail.allow_reply) == expected
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("case", MODEL_CASES, ids=[case.case_id for case in MODEL_CASES])
     async def test_engines_reach_the_same_decision(self, case: ModelCase):
         """One canned model completion drives both engines to the same allow-or-block decision."""

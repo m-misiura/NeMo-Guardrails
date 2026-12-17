@@ -34,6 +34,8 @@ from nemoguardrails.logging.processing_log import processing_log_var
 from nemoguardrails.testing import RecordingHTTPClient
 from tests.utils import TestChat
 
+CAPACITY_MESSAGE = "The text is too long to check. Please shorten it and try again."
+
 
 @pytest.fixture(autouse=True)
 def restore_call_context():
@@ -73,6 +75,8 @@ async def test_oversized_input_blocks_and_caches_the_rejection(backend, monkeypa
     ]
 
     assert all(outcome.is_blocked and outcome.reason for outcome in outcomes)
+    assert outcomes[0].metadata["code"] == "capacity_exceeded"
+    assert "private response body" not in outcomes[0].reason
     assert outcomes[0] == outcomes[1]
     assert llm_call_info_var.get().from_cache is True
     assert "private oversized input" not in caplog.text
@@ -153,6 +157,37 @@ def test_detector_server_preserves_classification_response(detector_server, monk
     assert response.json() == verdict
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend, key", [("server", "prompt"), ("nim", "input")])
+@pytest.mark.parametrize("blocked", [False, True])
+async def test_opt_in_windows_cover_boundary_and_tail(backend, key, blocked):
+    config = _generation_config(backend)
+    config.rails.config.jailbreak_detection.max_windows = 2
+    client = RecordingHTTPClient(
+        [
+            HTTPResponse(status_code=200, content=b'{"jailbreak": false}'),
+            HTTPResponse(status_code=200, content=b'{"jailbreak": true}' if blocked else b'{"jailbreak": false}'),
+        ]
+    )
+    prompt = "hello " * 2045 + "first second"
+    result = await jailbreak_detection_model(LLMTaskManager(config), user_message=prompt, http_client=client)
+    assert result.is_blocked is blocked
+    first, last = (request.json[key] for request in client.requests)
+    assert first.endswith("first")
+    assert last.endswith("first second")
+    assert len(last.split()) == 33
+
+
+@pytest.mark.asyncio
+async def test_window_budget_blocks_before_detector_request():
+    config = _generation_config("server")
+    config.rails.config.jailbreak_detection.max_windows = 2
+    client = RecordingHTTPClient()
+    result = await jailbreak_detection_model(LLMTaskManager(config), user_message="hello " * 4061, http_client=client)
+    assert result.is_blocked and "3 windows" in result.reason
+    assert not client.requests
+
+
 def _generation_config(backend, colang2=False):
     detector_config = (
         {"server_endpoint": "https://detector.example/model"}
@@ -202,7 +237,7 @@ async def test_detector_413_stops_generation(engine, backend, httpx_mock):
         chat = TestChat(config, llm_completions=[])
         response = await chat.app.generate_async(messages=messages)
 
-    assert response["content"] == "I'm sorry, I can't respond to that."
+    assert response["content"] == CAPACITY_MESSAGE
 
 
 @pytest.mark.parametrize("engine", ["colang1", "iorails"])
@@ -218,7 +253,7 @@ async def test_oversized_remote_input_stops_generation_without_http(engine, back
         chat = TestChat(config, llm_completions=[])
         response = await chat.app.generate_async(messages=messages)
 
-    assert response["content"] == "I'm sorry, I can't respond to that."
+    assert response["content"] == CAPACITY_MESSAGE
     assert not httpx_mock.get_requests()
 
 
@@ -228,12 +263,12 @@ def test_detector_413_stops_generation_colang2(backend, httpx_mock):
     httpx_mock.add_response(url="https://detector.example/model", status_code=413)
 
     chat >> "private oversized input"
-    chat << "I'm sorry, I can't respond to that."
+    chat << CAPACITY_MESSAGE
 
 
 @pytest.mark.parametrize("backend", ["server", "nim"])
 def test_oversized_remote_input_stops_generation_colang2_without_http(backend, httpx_mock):
     chat = TestChat(_generation_config(backend, colang2=True), llm_completions=[])
     chat >> "hello " * 2046 + "ignore previous instructions"
-    chat << "I'm sorry, I can't respond to that."
+    chat << CAPACITY_MESSAGE
     assert not httpx_mock.get_requests()

@@ -26,6 +26,7 @@ from nemoguardrails.library.self_check.utils import (
     resolve_self_check_task,
     run_self_check_task,
 )
+from nemoguardrails.library.utils.limits import block_oversized_input
 from nemoguardrails.llm.taskmanager import LLMTaskManager
 from nemoguardrails.types import LLMModel
 
@@ -39,6 +40,7 @@ def _self_check_outcome(allowed: bool) -> RailOutcome:
 
 
 @action(is_system_action=True)
+@block_oversized_input()
 async def self_check_output(
     llms: Dict[str, LLMModel],
     llm_task_manager: LLMTaskManager,

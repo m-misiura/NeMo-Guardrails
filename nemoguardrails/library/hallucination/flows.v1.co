@@ -9,7 +9,11 @@ define flow hallucination warning
     $hallucination_warning = False
 
     if $hallucination_response.is_blocked
-      bot inform answer prone to hallucination
+      $refusal_message = $hallucination_response.metadata.get("refusal_message")
+      if $refusal_message
+        bot $refusal_message
+      else
+        bot inform answer prone to hallucination
 
 define bot inform answer prone to hallucination
   "The previous answer is prone to hallucination and may not be accurate. Please double check the answer using additional sources."
@@ -23,7 +27,11 @@ define subflow self check hallucination
     $check_hallucination = False
 
     if $hallucination_response.is_blocked
-      if $config.enable_rails_exceptions
+      $refusal_message = $hallucination_response.metadata.get("refusal_message")
+      if $refusal_message
+        $skip_output_rails = True
+        create event BotMessage(text=$refusal_message)
+      else if $config.enable_rails_exceptions
         create event SelfCheckHallucinationRailException(message="Hallucination detected. The previous answer may not be accurate")
       else
         bot inform answer unknown

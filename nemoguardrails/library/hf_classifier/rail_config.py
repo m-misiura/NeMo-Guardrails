@@ -97,11 +97,25 @@ class RemoteHFClassifierConfig(_HFClassifierBase):
         description="Remote backend parameters: "
         "'timeout' (float, seconds), 'verify_ssl' (bool), "
         "'ca_cert'/'client_cert'/'client_key' (str, paths). "
+        "For sequence classification, set tokenizer_path and max_length to enable "
+        "local windowing with optional stride and max_windows. "
         "Note: 'ca_cert' replaces (not extends) system CAs; use a "
         "concatenated bundle to include both custom and system CAs.",
     )
 
-    _KNOWN_PARAMS: frozenset = frozenset({"timeout", "verify_ssl", "ca_cert", "client_cert", "client_key"})
+    _KNOWN_PARAMS: frozenset = frozenset(
+        {
+            "timeout",
+            "verify_ssl",
+            "ca_cert",
+            "client_cert",
+            "client_key",
+            "tokenizer_path",
+            "max_length",
+            "stride",
+            "max_windows",
+        }
+    )
 
     @model_validator(mode="after")
     def _validate_remote(self) -> "RemoteHFClassifierConfig":
@@ -110,6 +124,17 @@ class RemoteHFClassifierConfig(_HFClassifierBase):
         if self.api_key_env_var and not self.base_url.startswith("https://"):
             raise ValueError("base_url must use HTTPS when api_key_env_var is configured")
         self.base_url = self.base_url.rstrip("/")
+        params = self.parameters
+        if {"tokenizer_path", "max_length", "stride", "max_windows"}.intersection(params):
+            if not isinstance(params.get("tokenizer_path"), str) or not params["tokenizer_path"].strip():
+                raise ValueError("Remote HF windowing requires a local tokenizer_path.")
+            for key, default in (("max_length", None), ("max_windows", 128)):
+                value = params.get(key, default)
+                if type(value) is not int or value < 1:
+                    raise ValueError(f"Remote HF windowing requires a positive integer {key}.")
+            stride = params.get("stride", 0)
+            if type(stride) is not int or not 0 <= stride < params["max_length"]:
+                raise ValueError("Remote HF stride must be a non-negative integer smaller than max_length.")
         unknown = set(self.parameters) - self._KNOWN_PARAMS
         if unknown:
             log.warning(

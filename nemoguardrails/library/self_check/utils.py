@@ -19,6 +19,7 @@ from collections.abc import Collection
 from typing import Any, Dict, List, Optional
 
 from nemoguardrails.context import llm_call_info_var
+from nemoguardrails.library.utils.prompt_windows import parse_judge_verdict, render_prompt_windows
 from nemoguardrails.llm.call import llm_call, warn_if_truncated
 from nemoguardrails.logging.explain import LLMCallInfo
 from nemoguardrails.types import LLMModel
@@ -150,26 +151,28 @@ async def run_self_check_task(
     available_prompt_tasks = {prompt.task for prompt in llm_task_manager.config.prompts or []}
     prompt_task = get_self_check_prompt_task(task, default_task, available_prompt_tasks)
 
-    prompt = llm_task_manager.render_task_prompt(
-        task=prompt_task,
-        context=prompt_context,
-    )
+    prompts = render_prompt_windows(llm_task_manager, prompt_task, prompt_context)
     stop = llm_task_manager.get_stop_tokens(task=prompt_task)
     task_max_tokens = llm_task_manager.get_max_tokens(task=prompt_task) or max_tokens
 
-    llm_call_info_var.set(LLMCallInfo(task=prompt_task))
+    for prompt in prompts:
+        llm_call_info_var.set(LLMCallInfo(task=prompt_task))
 
-    llm_response = await llm_call(
-        llm,
-        prompt,
-        stop=stop,
-        llm_params={
-            "temperature": lowest_temperature,
-            "max_tokens": task_max_tokens,
-        },
-    )
-    warn_if_truncated(llm_response, prompt_task)
-    response = llm_response.content
-
-    result = parse_self_check_output(llm_task_manager, prompt_task, response)
-    return bool(result[0]), response
+        llm_response = await llm_call(
+            llm,
+            prompt,
+            stop=stop,
+            llm_params={
+                "temperature": lowest_temperature,
+                "max_tokens": task_max_tokens,
+            },
+        )
+        warn_if_truncated(llm_response, prompt_task)
+        result = parse_judge_verdict(
+            llm_response,
+            lambda text: parse_self_check_output(llm_task_manager, prompt_task, text),
+            windowed=len(prompts) > 1,
+        )
+        if not result[0]:
+            return False, llm_response.content
+    return True, llm_response.content
